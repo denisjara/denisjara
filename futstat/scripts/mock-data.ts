@@ -2544,7 +2544,9 @@ const homeFile: HomeFile = {
       .sort((a, b) => Date.parse(a.match.date) - Date.parse(b.match.date) || a.match.id.localeCompare(b.match.id));
   })(),
   daily: (() => {
-    const d = dailyDays.find((x) => x.counts.picks > 0);
+    // como el motor (publish/daily.ts, homeDaily): el primer día con top, es decir, con picks de partidos que aún no han
+    // empezado. A última hora los partidos de hoy ya han empezado y su top está vacío: la portada muestra el día siguiente
+    const d = dailyDays.find((x) => x.top.length > 0);
     if (!d) return undefined;
     const byId = new Map(d.matches.map((x) => [x.match.id, x.match]));
     return { date: d.date, matches: d.counts.matches, picks: d.counts.picks, top: d.top.slice(0, 4).map((t) => ({ match: byId.get(t.matchId)!, pick: t.pick })) };

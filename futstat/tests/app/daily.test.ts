@@ -330,7 +330,9 @@ describe('pronósticos del día: capa de datos', () => {
 
 describe('pronósticos del día: utilidades de la página', () => {
   const daily = normalizeDataFile('daily.json', mock('daily.json')) as DailyFile;
-  const day = daily.days[0];
+  // el primer día con top publicado (el de la portada): a última hora los partidos de hoy ya han empezado, el top de hoy
+  // está vacío y la página lo deriva de los partidos (se prueba abajo con `top: []`)
+  const day = daily.days.find((d) => d.top.length > 0)!;
   const meta = (id: string, tier: number, kind: CompetitionMeta['kind']) => ({ id, tier, kind, name: id }) as CompetitionMeta;
   const metas = [meta('champions', 10, 'continental'), meta('laliga', 10, 'league'), meta('brasileirao', 7, 'league'), meta('copadelrey', 6, 'cup'), meta('europa', 8, 'continental')];
 
