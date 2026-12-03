@@ -928,17 +928,12 @@ describe('job latido (reactivar la cadena si está parada)', () => {
 // Disparadores e invariantes de seguridad (los dos workflows)
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Actions (y SHA) ya usadas en el repositorio antes de esta revisión. */
-const PINNED = new Set([
-  'actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09',
-  'actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444',
-  'actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25',
-  'actions/cache/save@caa296126883cff596d87d8935842f9db880ef25',
-  'actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f',
-  'actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9',
-  'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d',
-  'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346',
-]);
+/**
+ * Solo actions oficiales de GitHub (sin terceros). La versión exacta no se fija aquí: la
+ * sube Dependabot (.github/dependabot.yml) y este test no debe bloquear sus PR; lo que se
+ * exige es un SHA de commit completo con la versión en un comentario.
+ */
+const TRUSTED_OWNERS = new Set(['actions', 'github']);
 
 describe('disparadores', () => {
   it('cron de respaldo cada 2 h (la cadencia la marca el latido) y entrada origen manual|latido', () => {
@@ -958,11 +953,13 @@ describe('invariantes de seguridad', () => {
   for (const name of ['futstat-daily.yml', 'futstat-heartbeat.yml']) {
     const w = loadWorkflow(name);
 
-    it(`${name}: actions fijadas a un SHA completo ya usado en el repositorio`, () => {
-      const uses = [...w.text.matchAll(/^\s*(?:-\s+)?uses:\s*(\S+)/gm)].map((m) => m[1]);
-      for (const u of uses) {
+    it(`${name}: solo actions oficiales, fijadas a un SHA completo con su versión anotada`, () => {
+      const lines = [...w.text.matchAll(/^\s*(?:-\s+)?uses:\s*(\S+)(.*)$/gm)];
+      const uses = lines.map((m) => m[1]);
+      for (const [, u, rest] of lines) {
         expect(u).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/);
-        expect(PINNED.has(u), u).toBe(true);
+        expect(TRUSTED_OWNERS.has(u.split('/')[0]), u).toBe(true);
+        expect(rest, u).toMatch(/^\s+# v\d+(\.\d+)*\s*$/);
       }
       if (name === 'futstat-daily.yml') expect(uses.length).toBeGreaterThan(5);
       else expect(uses).toEqual([]);
