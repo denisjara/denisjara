@@ -10,6 +10,7 @@
  * (vista del pasado): sin estado, sin fuga.
  */
 import { MODEL } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { MatchRecord } from '../types';
 
 const DAY_MS = 86_400_000;
@@ -92,5 +93,5 @@ export function productionTotalFactor(o: {
   lambdaAway: number;
 }): number {
   if (o.hasMarketTotal || o.kind === 'cup' || !o.before) return 1;
-  return shrinkFactor(o.lambdaHome + o.lambdaAway, leagueTotal(o.before, o.compId).mean, MODEL.totalShrink.s);
+  return shrinkFactor(o.lambdaHome + o.lambdaAway, leagueTotal(o.before, o.compId).mean, modelParam('totals.s', MODEL.totalShrink.s));
 }

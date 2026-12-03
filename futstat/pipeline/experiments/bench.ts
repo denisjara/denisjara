@@ -30,6 +30,7 @@ import {
 import { propsFor } from '../publish/matches';
 import type { ModelSuite } from '../analytics/ratings';
 import { historyView } from './history';
+import { overridesKey } from '../learning/overrides';
 import { BASELINE_VARIANT, isEmptyVariant, type ModelVariant } from './types';
 
 const DAY_MS = 86_400_000;
@@ -70,8 +71,21 @@ export const WINDOW_NAMES = Object.keys(WINDOWS) as WindowName[];
 /** El banco predice también los partidos terminados de temporadas pasadas desde esta fecha (ventana prev). */
 export const PAST_SEASONS_FROM = `${WINDOWS.prev.from}T00:00:00Z`;
 
+/**
+ * Ventana dinámica (autoajuste semanal, pipeline/learning/autotune.ts): partidos con inicio en [from, to) (ms, UTC) de
+ * la temporada actual, de una pasada o de cualquiera. No sustituye a las ventanas del protocolo (WINDOWS).
+ */
+export interface WindowSpec {
+  name: string;
+  label: string;
+  from: number;
+  to: number;
+  season: 'current' | 'past' | 'any';
+}
+
 /** El partido pertenece a la ventana (fechas y temporada actual/pasada). */
-export function inWindow(i: Pick<MatchInfo, 't' | 'currentSeason'>, w: WindowName): boolean {
+export function inWindow(i: Pick<MatchInfo, 't' | 'currentSeason'>, w: WindowName | WindowSpec): boolean {
+  if (typeof w !== 'string') return i.t >= w.from && i.t < w.to && (w.season === 'any' || i.currentSeason === (w.season === 'current'));
   if (WINDOWS[w].season === 'pooled') return inWindow(i, 'tuning') || inWindow(i, 'prev');
   const { from, to } = windowRange(w);
   return i.t >= from && i.t < to && i.currentSeason === (WINDOWS[w].season === 'current');
@@ -262,7 +276,7 @@ function missingRegularOf(lines: readonly PlayerLine[], teamId: string): boolean
  * (pastSeasonsFrom), temporadas pasadas desde esa fecha. A 90'; sin resolver ⇒ excluido. Los segmentos se calculan
  * solo con información anterior al inicio de cada partido.
  */
-export function matchInfos(ctx: BuildContext): Map<string, MatchInfo> {
+export function matchInfos(ctx: BuildContext, only?: ReadonlySet<string>): Map<string, MatchInfo> {
   const out = new Map<string, MatchInfo>();
   // fixtures de cada fase regular de liga (calendario conocido antes de la temporada) y partidos terminados por fase
   const phaseTotal = new Map<string, number>();
@@ -275,6 +289,7 @@ export function matchInfos(ctx: BuildContext): Map<string, MatchInfo> {
     if (m.status === 'finished' && m.score) (phaseDone.get(ph) ?? phaseDone.set(ph, []).get(ph)!).push(Date.parse(m.date));
   }
   for (const m of ctx.allMatches) {
+    if (only && !only.has(m.id)) continue;
     if (!m.currentSeason && !isPastSeasonTarget(ctx, m)) continue;
     const comp = ctx.configById.get(m.compId);
     if (!comp) continue;
@@ -399,6 +414,8 @@ export interface VariantRun {
   rows: Map<string, PredRow>;
   ctx?: BuildContext;
   dc?: DcCache;
+  /** resultado real de los partidos que usó la ejecución (los de onlyIds si se pidió) */
+  infos?: Map<string, MatchInfo>;
   seconds: number;
   fromCache?: boolean;
 }
@@ -480,8 +497,20 @@ export interface RunOptions {
   reuse?: VariantRun;
   /** DC walk-forward ya ajustado con los mismos datos de liga y los mismos ganchos dc (se restaura en vez de ajustar) */
   dc?: DcCache;
-  /** solo estos partidos (comprobación de fuga) */
+  /** solo estos partidos (comprobación de fuga, ventanas del autoajuste) */
   onlyIds?: Set<string>;
+  /**
+   * qué partes de `reuse` se reutilizan, en lugar de deducirlo de los ganchos (autoajuste: el campeón y los aspirantes
+   * son la misma variante vacía con distintas sobrescrituras de parámetros, pipeline/learning). ratings = modelos
+   * actuales y Elo; dc = Dixon-Coles walk-forward; stats = proyecciones de estadísticas; players = props (solo si
+   * además coinciden los λ). Sin este campo, la deducción habitual por identidad de los ganchos.
+   */
+  reuseParts?: { ratings: boolean; dc: boolean; stats: boolean; players: boolean };
+  /**
+   * inicio (ISO) de las predicciones de temporadas pasadas; por defecto PAST_SEASONS_FROM (ventana prev); null = solo
+   * la temporada actual
+   */
+  pastSeasonsFrom?: string | null;
   /** resultado real de los partidos (córners/tarjetas solo se proyectan si el partido tiene el dato); por defecto se
    *  calcula con el contexto de la propia ejecución */
   infos?: Map<string, MatchInfo>;
@@ -504,7 +533,8 @@ export function runVariant(variant: ModelVariant, data: EvalData, opts: RunOptio
   const empty = isEmptyVariant(variant);
   const reuse = opts.reuse;
   // los ganchos elo/dc pueden ser funciones: solo se reutiliza con los MISMOS objetos (o sin ganchos en ambas)
-  const sameRatings = !!reuse && variant.elo === reuse.variant.elo && variant.dc === reuse.variant.dc;
+  const parts = opts.reuseParts;
+  const sameRatings = !!reuse && (parts ? parts.ratings : variant.elo === reuse.variant.elo && variant.dc === reuse.variant.dc);
   const reuseSuite: ModelSuite | undefined = sameRatings ? reuse?.ctx?.suite : undefined;
   const ctx = createContext({
     stores: data.stores,
@@ -512,9 +542,9 @@ export function runVariant(variant: ModelVariant, data: EvalData, opts: RunOptio
     now: data.now,
     variant: empty ? undefined : variant,
     suite: reuseSuite,
-    pastSeasonsFrom: PAST_SEASONS_FROM,
+    pastSeasonsFrom: opts.pastSeasonsFrom === undefined ? PAST_SEASONS_FROM : (opts.pastSeasonsFrom ?? undefined),
   });
-  const dc = opts.dc ?? (reuse && variant.dc === reuse.variant.dc ? reuse.dc : undefined);
+  const dc = opts.dc ?? (reuse && (parts ? parts.dc : variant.dc === reuse.variant.dc) ? reuse.dc : undefined);
   if (dc) restoreDc(ctx, dc);
   else fitWalkForwardModels(ctx);
   predictWalkForward(ctx);
@@ -537,9 +567,9 @@ export function runVariant(variant: ModelVariant, data: EvalData, opts: RunOptio
   }
   // estadísticas: solo dependen de los ganchos `stats`; props de jugadores: de `stats`, `players` y los λ finales.
   // Solo partidos con el dato real (o con líneas de jugador).
-  const infos = opts.infos ?? matchInfos(ctx);
-  const reuseStats = !!reuse && sameStats(variant.stats, reuse.variant.stats);
-  const reusePlayers = reuseStats && variant.players === reuse!.variant.players;
+  const infos = opts.infos ?? matchInfos(ctx, opts.onlyIds);
+  const reuseStats = !!reuse && (parts ? parts.stats : sameStats(variant.stats, reuse.variant.stats));
+  const reusePlayers = reuseStats && (parts ? parts.players : variant.players === reuse!.variant.players);
   for (const row of rows.values()) {
     const info = infos.get(row.id);
     if (!info) continue;
@@ -581,7 +611,7 @@ export function runVariant(variant: ModelVariant, data: EvalData, opts: RunOptio
       if (pl.length) row.pl = pl;
     }
   }
-  return { variant, rows, ctx, dc: dc ?? serializeDc(ctx), seconds: (performance.now() - t0) / 1000 };
+  return { variant, rows, ctx, dc: dc ?? serializeDc(ctx), infos, seconds: (performance.now() - t0) / 1000 };
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +629,10 @@ interface BaselineCacheFile {
 }
 
 export function baselineCachePath(data: EvalData, code = codeFingerprint()): string {
-  return path.join(CACHE_DIR, 'cache', `baseline-${data.fingerprint}-${code}.json`);
+  // parámetros ajustados activos (pipeline/learning): forman parte de «producción», también de la línea base
+  const ov = overridesKey();
+  const suffix = ov ? `-p${crypto.createHash('sha1').update(ov).digest('hex').slice(0, 8)}` : '';
+  return path.join(CACHE_DIR, 'cache', `baseline-${data.fingerprint}-${code}${suffix}.json`);
 }
 
 /**
@@ -1027,7 +1060,8 @@ interface PlayerPair {
   v: PlayerPred;
 }
 
-interface Pair {
+/** Partido de una ventana con la predicción de la base (b) y de la variante (v) y sus pérdidas. */
+export interface Pair {
   i: MatchInfo;
   b: PredRow;
   v: PredRow;
@@ -1039,11 +1073,48 @@ interface Pair {
 
 const NO_PLAY: PlayerOutcome = { g: 0, s1: 0, sh2: 0, c: 0 };
 
+/** Pérdida de la base (b) y de la variante (v) de un partido (o de un par partido-jugador en las props). */
+export interface MetricItem {
+  day: string;
+  matchId: string;
+  b: number;
+  v: number;
+}
+
+/**
+ * Pérdidas por partido (o par partido-jugador) de cada métrica principal, en el orden de MAIN_METRICS y PLAYER_METRICS;
+ * las métricas sin dato tienen la lista vacía.
+ */
+export function metricItems(pairs: Pair[]): { key: MainKey; label: string; items: MetricItem[] }[] {
+  const out: { key: MainKey; label: string; items: MetricItem[] }[] = [];
+  for (const d of MAIN_METRICS) {
+    out.push({
+      key: d.key,
+      label: d.label,
+      items: pairs.flatMap((x) => {
+        const b = d.get(x.lb);
+        const v = d.get(x.lv);
+        return b === undefined || v === undefined ? [] : [{ day: x.i.day, matchId: x.i.id, b, v }];
+      }),
+    });
+  }
+  for (const d of PLAYER_METRICS) {
+    out.push({
+      key: d.key,
+      label: d.label,
+      items: pairs.flatMap((x) =>
+        x.pl.map((p) => ({ day: x.i.day, matchId: x.i.id, b: propLoss(p.b[d.field], p.y[d.field])[d.loss], v: propLoss(p.v[d.field], p.y[d.field])[d.loss] })),
+      ),
+    });
+  }
+  return out;
+}
+
 /** Métricas principales de un conjunto de pares (sin las que no tienen dato). */
 function mainMetricsOf(pairs: Pair[]): MainMetric[] {
   const out: MainMetric[] = [];
-  const push = (key: MainKey, label: string, items: { day: string; b: number; v: number }[]) => {
-    if (!items.length) return;
+  for (const { key, label, items } of metricItems(pairs)) {
+    if (!items.length) continue;
     out.push({
       key,
       label,
@@ -1052,36 +1123,20 @@ function mainMetricsOf(pairs: Pair[]): MainMetric[] {
       variant: mean(items.map((x) => x.v)),
       ci: bootstrapByDay(items.map((x) => ({ day: x.day, diff: x.v - x.b }))),
     });
-  };
-  for (const d of MAIN_METRICS) {
-    push(
-      d.key,
-      d.label,
-      pairs.flatMap((x) => {
-        const b = d.get(x.lb);
-        const v = d.get(x.lv);
-        return b === undefined || v === undefined ? [] : [{ day: x.i.day, b, v }];
-      }),
-    );
-  }
-  for (const d of PLAYER_METRICS) {
-    push(
-      d.key,
-      d.label,
-      pairs.flatMap((x) => x.pl.map((p) => ({ day: x.i.day, b: propLoss(p.b[d.field], p.y[d.field])[d.loss], v: propLoss(p.v[d.field], p.y[d.field])[d.loss] }))),
-    );
   }
   return out;
 }
 
-/** Compara una variante con la base en una ventana. */
-export function compare(
+/**
+ * Pares (base, variante) de los partidos de una ventana con resultado y predicción de la base, en orden cronológico,
+ * con las props publicadas por ambas; `missing` = partidos sin predicción de la variante.
+ */
+export function windowPairs(
   base: VariantRun,
   run: VariantRun,
   infos: Map<string, MatchInfo>,
-  window: WindowName,
-  data: EvalData,
-): EvalReport {
+  window: WindowName | WindowSpec,
+): { pairs: Pair[]; sets: PlayerSets; missing: number } {
   const pairs: Pair[] = [];
   const sets: PlayerSets = { matches: 0, common: 0, onlyBaseline: 0, onlyBaselinePlayed: 0, onlyVariant: 0, onlyVariantPlayed: 0 };
   let missing = 0;
@@ -1117,6 +1172,18 @@ export function compare(
     }
     pairs.push({ i, b, v, lb: lossesOf(b, i), lv: lossesOf(v, i), pl });
   }
+  return { pairs, sets, missing };
+}
+
+/** Compara una variante con la base en una ventana. */
+export function compare(
+  base: VariantRun,
+  run: VariantRun,
+  infos: Map<string, MatchInfo>,
+  window: WindowName,
+  data: EvalData,
+): EvalReport {
+  const { pairs, sets, missing } = windowPairs(base, run, infos, window);
   const main = mainMetricsOf(pairs);
   const ciOf = (k: MainKey) => main.find((x) => x.key === k)?.ci ?? bootstrapByDay([]);
   const segments: SegmentReport[] = SEGMENTS.map((s) => {

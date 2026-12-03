@@ -11,12 +11,21 @@
  *    líneas de jugador o filas de clasificación (un fallo que vacía o recorta el almacén no debe sustituir en la caché
  *    al último almacén bueno: si esto falla, la caché no se guarda y la siguiente ejecución parte del anterior).
  * Un almacén que crece o se mantiene pasa; las podas normales (partidos de hace más de 900 días) son mucho menores.
+ *
+ * Subdirectorios (no son almacenes de competición; loadAllStores tampoco los lee):
+ *  - ledger/: registro en vivo de predicciones (pipeline/learning/ledger.ts). Cada <AAAA-MM>.json debe leerse, tener
+ *    `version: 1` y registros con forma válida (≤ 5 % mal formados) en su mes; builds.json debe leerse. El número de
+ *    registros entra en el resumen con la clave «ledger/» y no puede caer más del 25 % (la retención es de 400 días).
+ *  - learning/: estado del autoajuste (params.json y tuning-log.json): JSON legible con la forma esperada.
+ *  Cualquier otro archivo en ellos (salvo temporales de una escritura interrumpida) es un problema.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { STORE_DIR } from '../pipeline/config';
 import { readStoreFile } from '../pipeline/store';
+import { BUILDS_FILE, monthOf, recordProblem } from '../pipeline/learning/ledger';
+import { PARAMS_FILE_NAME, TUNING_LOG_FILE_NAME } from '../pipeline/learning/params';
 
 export interface StoreSummary {
   [compId: string]: { matches: number; players: number; standingRows: number };
@@ -27,6 +36,91 @@ export const MAX_SHRINK = 0.25;
 /** Por debajo de estos tamaños no se comprueba la pérdida (competiciones nuevas o casi vacías). */
 const MIN_FOR_SHRINK = { matches: 40, players: 200, standingRows: 8 };
 const MAX_DROPPED_SHARE = 0.05;
+
+/** Clave del registro en vivo en el resumen (no puede chocar con un id de competición). */
+export const LEDGER_SUMMARY_KEY = 'ledger/';
+const TMP_FILE = /\.json(\.bak)?\.(\d+\.tmp|tmp-\d+)$/;
+
+/** Validación ligera de data-store/ledger: devuelve los registros válidos y los problemas. */
+export function checkLedgerDir(dir: string): { records: number; problems: string[] } {
+  const problems: string[] = [];
+  let records = 0;
+  if (!fs.existsSync(dir)) return { records, problems };
+  for (const f of fs.readdirSync(dir).sort()) {
+    const file = path.join(dir, f);
+    if (TMP_FILE.test(f)) continue;
+    if (!fs.statSync(file).isFile()) {
+      problems.push(`ledger/${f}: entrada inesperada`);
+      continue;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (e) {
+      problems.push(`ledger/${f}: JSON ilegible (${(e as Error).message})`);
+      continue;
+    }
+    if (f === BUILDS_FILE) {
+      const b = raw as { version?: unknown; builds?: unknown };
+      if (b?.version !== 1 || !Array.isArray(b.builds)) problems.push(`ledger/${f}: forma inesperada`);
+      continue;
+    }
+    const mm = /^(\d{4}-\d{2})\.json$/.exec(f);
+    if (!mm) {
+      problems.push(`ledger/${f}: archivo inesperado`);
+      continue;
+    }
+    const m = raw as { version?: unknown; records?: unknown };
+    if (m?.version !== 1 || !m.records || typeof m.records !== 'object' || Array.isArray(m.records)) {
+      problems.push(`ledger/${f}: no tiene la forma de un mes del registro en vivo`);
+      continue;
+    }
+    const entries = Object.entries(m.records as Record<string, unknown>);
+    let bad = 0;
+    const examples: string[] = [];
+    for (const [id, r] of entries) {
+      const p = recordProblem(id, r) ?? (monthOf((r as { kickoff: string }).kickoff) !== mm[1] ? 'mes del inicio distinto del archivo' : undefined);
+      if (p) {
+        bad++;
+        if (examples.length < 3) examples.push(`${id}: ${p}`);
+      }
+    }
+    records += entries.length - bad;
+    if (entries.length && bad / entries.length > MAX_DROPPED_SHARE) problems.push(`ledger/${f}: ${bad} de ${entries.length} registros mal formados (${examples.join('; ')})`);
+  }
+  return { records, problems };
+}
+
+/** Validación ligera de data-store/learning (estado del autoajuste). */
+export function checkLearningDir(dir: string): string[] {
+  const problems: string[] = [];
+  if (!fs.existsSync(dir)) return problems;
+  for (const f of fs.readdirSync(dir).sort()) {
+    if (TMP_FILE.test(f)) continue;
+    if (f !== PARAMS_FILE_NAME && f !== TUNING_LOG_FILE_NAME) {
+      problems.push(`learning/${f}: archivo inesperado`);
+      continue;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+    } catch (e) {
+      problems.push(`learning/${f}: JSON ilegible (${(e as Error).message})`);
+      continue;
+    }
+    if (f === PARAMS_FILE_NAME) {
+      const p = raw as { version?: unknown; overrides?: unknown; history?: unknown };
+      if (p?.version !== 1 || !p.overrides || typeof p.overrides !== 'object' || Array.isArray(p.overrides) || !Array.isArray(p.history)) {
+        problems.push(`learning/${f}: forma inesperada (version 1, overrides, history)`);
+      } else if (Object.values(p.overrides as Record<string, unknown>).some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+        problems.push(`learning/${f}: sobrescritura no numérica`);
+      }
+    } else if (!Array.isArray(raw) || raw.some((r) => !r || typeof r !== 'object' || typeof (r as { id?: unknown }).id !== 'string' || !Number.isFinite(Date.parse(String((r as { at?: unknown }).at))))) {
+      problems.push(`learning/${f}: forma inesperada (lista de rondas con id y at)`);
+    }
+  }
+  return problems;
+}
 
 const storeFiles = (dir: string) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /^[a-z0-9-]+\.json$/.test(f)).sort() : []);
 
@@ -55,6 +149,9 @@ export function summarizeStore(dir: string = STORE_DIR): { summary: StoreSummary
       standingRows: r.store.standings.reduce((n, g) => n + g.rows.length, 0),
     };
   }
+  const ledger = checkLedgerDir(path.join(dir, 'ledger'));
+  problems.push(...ledger.problems, ...checkLearningDir(path.join(dir, 'learning')));
+  if (fs.existsSync(path.join(dir, 'ledger'))) summary[LEDGER_SUMMARY_KEY] = { matches: ledger.records, players: 0, standingRows: 0 };
   return { summary, problems };
 }
 
@@ -64,7 +161,11 @@ export function shrinkProblems(before: StoreSummary, after: StoreSummary, maxShr
   for (const [comp, b] of Object.entries(before)) {
     const a = after[comp];
     if (!a) {
-      if (b.matches > 0) out.push(`${comp}: el almacén ha desaparecido (antes ${b.matches} partidos)`);
+      if (b.matches > 0) out.push(comp === LEDGER_SUMMARY_KEY ? `registro en vivo: ha desaparecido (antes ${b.matches} registros)` : `${comp}: el almacén ha desaparecido (antes ${b.matches} partidos)`);
+      continue;
+    }
+    if (comp === LEDGER_SUMMARY_KEY) {
+      if (b.matches >= MIN_FOR_SHRINK.matches && a.matches < b.matches * (1 - maxShrink)) out.push(`registro en vivo: ha bajado de ${b.matches} a ${a.matches} registros (más del ${Math.round(maxShrink * 100)} %)`);
       continue;
     }
     for (const k of ['matches', 'players', 'standingRows'] as const) {
@@ -89,7 +190,7 @@ export function main(args: string[]): number {
     if (!file) throw new Error('Uso: check-store.ts snapshot <archivo.json> [dir]');
     const { summary } = summarizeStore(positional[1] ?? STORE_DIR);
     fs.writeFileSync(file, JSON.stringify(summary));
-    console.log(`Resumen del almacén restaurado: ${Object.keys(summary).length} competiciones → ${file}`);
+    console.log(`Resumen del almacén restaurado: ${Object.keys(summary).filter((k) => k !== LEDGER_SUMMARY_KEY).length} competiciones → ${file}`);
     return 0;
   }
   if (cmd === 'check') {
@@ -113,8 +214,10 @@ export function main(args: string[]): number {
       annotate('error', 'Almacén dañado o recortado', `${problems.slice(0, 10).join('; ')}. No se guarda en caché: la próxima ejecución parte del último almacén bueno.`);
       return 1;
     }
-    const totals = Object.values(summary).reduce((t, s) => ({ m: t.m + s.matches, p: t.p + s.players }), { m: 0, p: 0 });
-    console.log(`Almacén correcto: ${Object.keys(summary).length} competiciones, ${totals.m} partidos, ${totals.p} líneas de jugador.`);
+    const comps = Object.entries(summary).filter(([k]) => k !== LEDGER_SUMMARY_KEY);
+    const totals = comps.reduce((t, [, s]) => ({ m: t.m + s.matches, p: t.p + s.players }), { m: 0, p: 0 });
+    const ledgerLine = summary[LEDGER_SUMMARY_KEY] ? `, registro en vivo con ${summary[LEDGER_SUMMARY_KEY].matches} predicciones` : '';
+    console.log(`Almacén correcto: ${comps.length} competiciones, ${totals.m} partidos, ${totals.p} líneas de jugador${ledgerLine}.`);
     return 0;
   }
   console.error('Uso: check-store.ts snapshot <archivo.json> [dir] | check [--baseline=<archivo.json>] [dir]');

@@ -53,6 +53,7 @@ import {
   type Elo,
 } from '../../src/lib/models';
 import { COMPETITION_BY_ID, MODEL, homeAdvGroup, isPlausibleMargin, overroundOf, type CompetitionConfig } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { MatchRecord } from '../types';
 import {
   eloGoalBaseTotal,
@@ -290,7 +291,7 @@ function configsOf(ctx: PredictContext): Map<string, CompetitionConfig> {
 
 /** Ventaja local del Elo (puntos) de los ratings: la de la variante o MODEL.eloHomeAdv. */
 function eloHomeAdvOf(ctx: PredictContext): number {
-  return ctx.variant?.elo?.homeAdv ?? MODEL.eloHomeAdv;
+  return ctx.variant?.elo?.homeAdv ?? modelParam('elo.homeAdv', MODEL.eloHomeAdv);
 }
 
 /**

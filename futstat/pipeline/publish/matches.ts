@@ -20,6 +20,7 @@ import type {
 } from '../../src/types/data';
 import { argmax3, mean, round } from '../../src/lib/models';
 import { isPlausibleMargin, overroundOf, type CompetitionConfig } from '../config';
+import { modelParam } from '../learning/overrides';
 import { hasAnyPrice, stripImplausibleOdds } from '../oddsGuard';
 import type { MatchRecord, PlayerLine, TeamMatchStats } from '../types';
 import { predictMatch, type PredictionResult } from '../analytics/predict';
@@ -356,7 +357,9 @@ export function propsFor(
  */
 function withPlayerHooks(ctx: BuildContext, base: PlayerPropsInput, match: MatchRecord, side: 'home' | 'away', before: number): PlayerPropsInput {
   const hooks = ctx.variant?.players;
-  let input: PlayerPropsInput = hooks?.rateHalfLifeDays !== undefined ? { ...base, rateHalfLifeDays: hooks.rateHalfLifeDays, asOf: before } : base;
+  // vida media de las tasas: gancho de la variante o parámetro ajustable (0 = sin ponderar, el valor del código)
+  const hl = hooks?.rateHalfLifeDays ?? modelParam('players.rateHalfLifeDays', 0);
+  let input: PlayerPropsInput = hooks?.rateHalfLifeDays !== undefined || hl > 0 ? { ...base, rateHalfLifeDays: hl, asOf: before } : base;
   if (!hooks?.adjust) {
     const adj = productionPlayerAdjust({ match: preMatchView(match), teamId: base.teamId, side, history: historyView(ctx.history, before), base: input }, ctx.oppFactorCache);
     return { ...input, ...adj, teamId: base.teamId, opponentId: base.opponentId };

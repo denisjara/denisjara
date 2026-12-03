@@ -1,4 +1,4 @@
-import { BadgePercent, CalendarCheck, CalendarDays, Dices, FlaskConical, House, ShieldCheck, Ticket, Users, type LucideIcon } from 'lucide-react';
+import { BadgePercent, CalendarCheck, CalendarDays, Dices, FlaskConical, GraduationCap, House, ShieldCheck, Ticket, Users, type LucideIcon } from 'lucide-react';
 
 export interface NavItem {
   to: string;
@@ -38,7 +38,14 @@ export const MAIN_NAV: NavItem[] = [
   { to: '/jugadores', label: 'Jugadores', icon: Users, description: 'Forma y estadísticas de jugadores', drawerOnly: true },
   { to: '/valor', label: 'Valor', icon: BadgePercent, description: 'Apuestas con valor esperado positivo', drawerOnly: true },
   { to: '/modelo', label: 'Modelo', icon: FlaskConical, description: 'Metodología y backtest', drawerOnly: true },
+  {
+    to: '/aprendizaje',
+    label: 'Aprendizaje',
+    icon: GraduationCap,
+    description: 'Registro en vivo de las predicciones frente al mercado y revisión semanal de los ajustes del modelo',
+    drawerOnly: true,
+  },
 ];
 
-/** Barra inferior móvil: las 6 entradas de uso diario (el resto —Jugadores, Valor, Modelo— queda en el cajón del menú). */
+/** Barra inferior móvil: las 6 entradas de uso diario (el resto —Jugadores, Valor, Modelo, Aprendizaje— queda en el cajón del menú). */
 export const BOTTOM_NAV: NavItem[] = MAIN_NAV.filter((x) => !x.drawerOnly).slice(0, 6);

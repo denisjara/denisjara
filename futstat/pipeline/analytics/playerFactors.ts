@@ -19,6 +19,7 @@
  * contextos (`OppFactorCache`) la crea el build por contexto, y su clave fija TODO lo que entra en el contexto.
  */
 import { MODEL } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { MatchRecord } from '../types';
 import type { HistoryView, PreMatch } from '../experiments/types';
 import { availabilityAdjust, PRODUCTION_MINUTES_FACTOR } from './availability';
@@ -91,8 +92,10 @@ export function factorRatios(
   const out = { shots: 1, shotsOnTarget: 1, cards: 1 };
   const sc = oppStatContext(match, history, cache);
   if (!sc) return out;
+  // contracción de las proyecciones de producción (la de los factores base de propsFor): PRIOR_N o el campeón ajustado
+  const prodN = modelParam('stats.priorN', PRIOR_N);
   for (const key of ['shots', 'shotsOnTarget', 'cards'] as const) {
-    const prod = expectedSideMixed(sc, key, match.home.id, match.away.id, side, PRIOR_N, PRIOR_N);
+    const prod = expectedSideMixed(sc, key, match.home.id, match.away.id, side, prodN, prodN);
     const alt = expectedSideMixed(sc, key, match.home.id, match.away.id, side, forN, agN);
     if (prod && alt && prod > 0 && alt > 0 && Number.isFinite(prod) && Number.isFinite(alt)) out[key] = alt / prod;
   }
@@ -102,10 +105,18 @@ export function factorRatios(
 /** Un factor exactamente 1 es el de respaldo de propsFor (sin proyección o con < 3 partidos): se deja. */
 export const scaledFactor = (f: number, r: number): number => (f === 1 || !(r > 0) || !Number.isFinite(r) ? f : f * r);
 
+/**
+ * Contracción de producción de los factores del rival: MODEL.propsOppShrink con `forN`/`agN` ajustables
+ * (`props.oppForN`, `props.oppAgN`; campeón del autoajuste semanal, pipeline/learning/params.ts).
+ */
+export function propsOppShrink(): { forN: number; agN: number } {
+  return { forN: modelParam('props.oppForN', MODEL.propsOppShrink.forN), agN: modelParam('props.oppAgN', MODEL.propsOppShrink.agN) };
+}
+
 /** Factores del rival de las props (tiros, tiros a puerta, tarjetas) con la contracción `shrink`. */
 export function oppFactorAdjust(
   i: { match: Pick<PreMatch, 'compId' | 'season' | 'home' | 'away'>; side: 'home' | 'away'; history: HistoryView; base: PlayerPropsInput },
-  shrink: { forN: number; agN: number } = MODEL.propsOppShrink,
+  shrink: { forN: number; agN: number } = propsOppShrink(),
   cache?: OppFactorCache,
 ): Pick<PlayerPropsInput, 'oppShotsFactor' | 'oppSotFactor' | 'cardsFactor'> {
   const r = factorRatios(i.match, i.history, i.side, shrink.forN, shrink.agN, cache);
@@ -132,6 +143,6 @@ export interface PlayerFactorsInput {
 export function productionPlayerAdjust(i: PlayerFactorsInput, cache?: OppFactorCache): Partial<PlayerPropsInput> {
   const out: Partial<PlayerPropsInput> = {};
   Object.assign(out, availabilityAdjust(i, PRODUCTION_MINUTES_FACTOR));
-  Object.assign(out, oppFactorAdjust(i, MODEL.propsOppShrink, cache));
+  Object.assign(out, oppFactorAdjust(i, propsOppShrink(), cache));
   return out;
 }

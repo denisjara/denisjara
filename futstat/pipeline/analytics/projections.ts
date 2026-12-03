@@ -22,6 +22,7 @@ import {
 } from '../../src/lib/models';
 import type { MatchRecord, TeamMatchStats } from '../types';
 import type { DispersionMode } from '../experiments/types';
+import { modelParam } from '../learning/overrides';
 
 export type StatKey = StatProjection['key'];
 
@@ -218,8 +219,8 @@ function usable(m: MatchRecord): boolean {
  *                (los no terminados o sin estadísticas se ignoran; duplicados por id también).
  */
 export function buildStatContext(matches: MatchRecord[], compId: string, opts: StatContextOptions = {}): StatContext {
-  const halfLife = opts.halfLifeDays ?? HALF_LIFE_DAYS;
-  const leaguePriorN = opts.leaguePriorN ?? LEAGUE_PRIOR_N;
+  const halfLife = opts.halfLifeDays ?? modelParam('stats.halfLifeDays', HALF_LIFE_DAYS);
+  const leaguePriorN = opts.leaguePriorN ?? modelParam('stats.leaguePriorN', LEAGUE_PRIOR_N);
   const defs = opts.keys ? STAT_DEFS.filter((d) => opts.keys!.includes(d.key)) : STAT_DEFS;
   const mode: DispersionMode = opts.dispersion ?? 'pooled';
   const seen = new Set<string>();
@@ -323,7 +324,7 @@ export function buildStatContext(matches: MatchRecord[], compId: string, opts: S
     dispersion[def.key] = Infinity;
   }
 
-  const ctx: StatContext = { compId, league, dispersion, teams, priorN: opts.priorN ?? PRIOR_N };
+  const ctx: StatContext = { compId, league, dispersion, teams, priorN: opts.priorN ?? modelParam('stats.priorN', PRIOR_N) };
 
   // ---- dispersión NB por método de momentos sobre los residuos del modelo (partidos de la competición o todos)
   for (const def of defs) {

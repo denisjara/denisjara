@@ -1,19 +1,26 @@
 # ---------------------------------------------------------------------------
-# FutStat Lab — actualización automática (cada 3 horas)
+# FutStat Lab — actualización automática (aprox. cada hora)
 #
 # Descarga los datos públicos de ESPN, recalcula todos los modelos (Elo,
 # Dixon-Coles, mercados, proyecciones, jugadores, simulaciones y backtest),
-# compila la web y la publica en GitHub Pages:
+# guarda el registro en vivo de predicciones (data-store/ledger), compila la web
+# y la publica en GitHub Pages:
 #   https://denisjara.github.io/denisjara/
+# Después, una vez por semana, el job "learn" ejecuta el autoajuste
+# campeón/aspirante (npm run learn:tune); los parámetros que adopte se aplican
+# en la siguiente publicación.
+#
+# Jobs: gate (¿hace falta publicar?) → build → deploy → learn (solo si toca ronda).
 #
 # Requisito único: Settings → Pages → Build and deployment → Source: "GitHub Actions".
 # Nota: los cron de GitHub solo se ejecutan en la rama por defecto (main) y
-# pueden retrasarse unos minutos en horas de mucha carga.
+# pueden retrasarse o descartarse en horas de mucha carga (ver "on:").
 #
 # Reglas de seguridad de este workflow (mantenerlas al editarlo):
 #   - Cada action está fijada a un SHA de commit completo (el comentario indica
 #     la versión). Dependabot (.github/dependabot.yml) propone las subidas.
-#   - Permisos mínimos por job: nada por defecto; "build" solo lee el repo y
+#   - Permisos mínimos por job: nada por defecto; "gate" solo lee la lista de
+#     despliegues (y la web pública), "build" y "learn" solo leen el repo y
 #     "deploy" solo puede publicar en Pages.
 #   - Nunca interpolar contextos ${{ ... }} no confiables (títulos, ramas,
 #     mensajes de commit, entradas de usuario...) dentro de `run:`. Si hace falta
@@ -29,19 +36,27 @@
 name: "FutStat Lab — actualización automática"
 
 on:
-  # Cada 3 horas (en UTC: 00:17, 03:17, 06:17 … 21:17), para recoger resultados
-  # nuevos, cuotas que se mueven y partidos del día. El minuto 17 evita la
-  # congestión de las ejecuciones programadas en punto. Con la caché del almacén
-  # cada pasada tarda pocos minutos (solo descarga lo nuevo).
-  # GitHub puede retrasar o descartar ejecuciones programadas cuando hay mucha carga
-  # (en los primeros días se saltó 3 de 5). El segundo cron (:47) es un reintento
-  # dentro de la misma franja de 3 horas: si ambos se ejecutan, solo se refrescan
-  # los datos dos veces (la concurrencia del workflow evita que se solapen).
+  # Objetivo: publicar aproximadamente CADA HORA (resultados nuevos, cuotas que se
+  # mueven, partidos del día y el registro en vivo de predicciones antes de cada saque).
+  # GitHub descarta buena parte de las ejecuciones programadas cuando hay carga: con
+  # los antiguos cron cada 3 h (:17 y :47) el 2-dic-2026 solo hubo 2 ejecuciones
+  # (03:39 y 15:05 UTC), con huecos de hasta 12 h. Por eso se programa un disparo
+  # cada 10 minutos (minutos 3, 13, 23… para evitar el minuto 0, el más congestionado)
+  # y el job "gate" decide si de verdad hace falta: solo compila si la última
+  # publicación (generatedAt de data/meta.json) tiene 50 minutos o más. Así, aunque
+  # GitHub se salte muchos disparos, alguno llega cada hora, y los que sobran terminan
+  # en segundos sin descargar nada de ESPN.
+  # La concurrencia del workflow (abajo) impide que dos ejecuciones se solapen; GitHub
+  # deja como mucho una pendiente y cancela las demás (aparecen como "cancelled").
   schedule:
-    - cron: '17 */3 * * *'
-    - cron: '47 */3 * * *'
-  # Ejecución manual desde la pestaña Actions ("Run workflow").
+    - cron: '3,13,23,33,43,53 * * * *'
+  # Ejecución manual desde la pestaña Actions ("Run workflow"). Siempre compila.
   workflow_dispatch:
+    inputs:
+      force_tune:
+        description: 'Forzar una ronda de autoajuste aunque la última tenga menos de 7 días'
+        type: boolean
+        default: false
   # Redespliegue automático cuando cambia el código del proyecto o este workflow.
   push:
     branches: [main]
@@ -59,13 +74,93 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Puerta de frescura: en las ejecuciones programadas solo se compila si la web
+  # publicada tiene 50 minutos o más (o si no se puede leer su meta.json), o si el
+  # último despliegue de Pages es de un commit distinto del actual de main. Esto
+  # último recupera los push que la concurrencia cancela: un push que llega mientras
+  # otra ejecución compila queda pendiente, y el siguiente disparo programado lo
+  # sustituye (GitHub solo deja una ejecución pendiente por grupo). Las ejecuciones
+  # manuales y los push siempre compilan. Sin checkout; solo lee un JSON público de
+  # la propia web y la lista de despliegues del repositorio (deployments: read).
+  gate:
+    name: ¿Toca actualizar?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      deployments: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Comprobar la antigüedad de la web publicada
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PAGES_OWNER: ${{ github.repository_owner }}
+          PAGES_REPO: ${{ github.event.repository.name }}
+          MIN_INTERVAL_MINUTES: '50'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Ejecución $EVENT_NAME: se compila siempre." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # En algunos eventos programados el payload no trae el repositorio: se usa GITHUB_REPOSITORY (dueño/nombre).
+          repo="${PAGES_REPO:-${GITHUB_REPOSITORY#*/}}"
+          # Parámetro único para no recibir una copia antigua de la caché de Pages (max-age 10 min).
+          url="https://${PAGES_OWNER}.github.io/${repo}/data/meta.json?gate=$(date -u +%s)"
+          verdict="true sin-lectura"
+          if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 -H 'Cache-Control: no-cache' -o "$RUNNER_TEMP/meta.json" "$url"; then
+            verdict="$(node -e '
+              const fs = require("fs");
+              const min = Number(process.argv[2]);
+              let t = NaN;
+              try { t = Date.parse(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).generatedAt); } catch {}
+              const age = (Date.now() - t) / 60000;
+              // Ilegible o muy en el futuro (reloj o dato erróneo): se compila.
+              if (!Number.isFinite(age) || age < -60) console.log("true generatedAt-ilegible");
+              else console.log((age >= min ? "true" : "false") + " " + Math.round(age) + "-min");
+            ' "$RUNNER_TEMP/meta.json" "$MIN_INTERVAL_MINUTES")" || verdict="true error-al-leer"
+          fi
+          run="${verdict%% *}"
+          [ "$run" = "true" ] || run="false"
+          # Web reciente pero de otro commit (un push cancelado mientras otra ejecución
+          # compilaba): se compila. Si la API no responde, solo cuenta la antigüedad.
+          code="mismo-commit"
+          if [ "$run" = "false" ]; then
+            deployed="$(curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/deployments?environment=github-pages&per_page=1" \
+              | node -e '
+                let s = "";
+                process.stdin.on("data", (d) => (s += d)).on("end", () => {
+                  let sha = "";
+                  try { const a = JSON.parse(s); if (Array.isArray(a) && a[0] && /^[0-9a-f]{40}$/.test(a[0].sha)) sha = a[0].sha; } catch {}
+                  console.log(sha);
+                });
+              ')" || deployed=""
+            if [ -z "$deployed" ]; then
+              code="commit-desconocido"
+            elif [ "$deployed" != "$GITHUB_SHA" ]; then
+              run="true"
+              code="commit-nuevo-${GITHUB_SHA:0:7}-publicado-${deployed:0:7}"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Publicación anterior: ${verdict#* } (umbral ${MIN_INTERVAL_MINUTES} min), ${code} → compilar: $run" | tee -a "$GITHUB_STEP_SUMMARY"
+
   build:
     name: Datos, modelos y compilación
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Solo lectura del repositorio (la caché de Actions no necesita permisos del token).
     permissions:
       contents: read
+    outputs:
+      # "true" si conviene lanzar el job de autoajuste (prefiltro barato del paso 17).
+      tune-due: ${{ steps.tune-due.outputs.due }}
     defaults:
       run:
         # Todos los comandos `run` se ejecutan dentro del proyecto.
@@ -146,7 +241,10 @@ jobs:
 
       # 9. Guarda el almacén en caché justo después de comprobarlo (aunque falle un
       #    paso posterior, lo descargado no se pierde para la próxima ejecución).
-      #    Solo si el almacén pasó la comprobación.
+      #    Solo si el almacén pasó la comprobación. Si el build termina bien, el paso 17
+      #    guarda otra copia (sufijo -b) que incluye además el registro en vivo
+      #    (data-store/ledger) escrito por data:build; la siguiente ejecución restaura
+      #    siempre la clave futstat-store- más reciente.
       - name: Guardar caché del almacén de datos
         if: always() && steps.store-check.outcome == 'success' && steps.restore-store.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -154,17 +252,20 @@ jobs:
           path: futstat/data-store
           key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}
 
-      # 9b. Copia de seguridad semanal del almacén como artefacto (90 días): solo la pasada
-      #     de las 00:17 UTC de los lunes y las ejecuciones manuales. La caché de
-      #     Actions se expulsa tras 7 días sin uso; el histórico de cuotas y los resúmenes
-      #     antiguos no se pueden volver a descargar. Restaurar: descargar el artefacto
-      #     "futstat-data-store-…" de la ejecución y copiarlo en futstat/data-store/
-      #     (ver README, "Copia de seguridad del almacén").
+      # 9b. Copia de seguridad semanal del almacén como artefacto (90 días): las pasadas
+      #     programadas de los lunes entre 00:00 y 05:59 UTC (hasta ~6; una ventana de
+      #     6 h porque GitHub puede saltarse muchos disparos: el 2-dic-2026 solo hubo 2
+      #     en todo el día) y las ejecuciones manuales. La caché de
+      #     Actions se expulsa tras 7 días sin uso; el histórico de cuotas, los resúmenes
+      #     antiguos, el registro en vivo (ledger/) y el estado del autoajuste (learning/)
+      #     no se pueden volver a generar. Restaurar: descargar el artefacto
+      #     "futstat-data-store-…" de la ejecución y copiar su contenido (con las carpetas
+      #     ledger/ y learning/) en futstat/data-store/ (ver README, "Copia de seguridad del almacén").
       - name: Decidir copia semanal del almacén
         id: weekly
         if: always() && steps.store-check.outcome == 'success'
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || { [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$(date -u +%u)" = "1" ] && [ "$(date -u +%H)" -lt 3 ]; }; then
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || { [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$(date -u +%u)" = "1" ] && [ "$(date -u +%-H)" -lt 6 ]; }; then
             echo "backup=true" >> "$GITHUB_OUTPUT"
           else
             echo "backup=false" >> "$GITHUB_OUTPUT"
@@ -174,14 +275,23 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: futstat-data-store-${{ github.run_id }}
-          path: futstat/data-store/*.json
+          # Los almacenes por competición y las subcarpetas del aprendizaje continuo
+          # (sin los *.json.bak temporales). La raíz común es futstat/data-store/,
+          # así que el artefacto conserva ledger/ y learning/ como carpetas.
+          path: |
+            futstat/data-store/*.json
+            futstat/data-store/ledger/**
+            futstat/data-store/learning/**
           retention-days: 90
           if-no-files-found: ignore
 
       # 10. Ajusta los modelos y genera los JSON publicados en public/data/
       #     (Elo, Dixon-Coles, ensamble con mercado, mercados, córners/tarjetas/tiros,
       #     jugadores, simulación Monte Carlo, backtest, apuestas de valor).
+      #     Aplica los parámetros adoptados por el autoajuste (data-store/learning/params.json)
+      #     y actualiza el registro en vivo de predicciones (data-store/ledger/).
       - name: Calcular modelos y generar JSON
+        id: build-models
         timeout-minutes: 20
         run: npm run data:build
 
@@ -254,6 +364,71 @@ jobs:
         with:
           path: futstat/dist
 
+      # 17. data:build escribe el registro en vivo (data-store/ledger/: predicciones
+      #     guardadas antes de cada partido, congeladas en el saque inicial y liquidadas
+      #     con el resultado). Se guarda en caché SOLO cuando todo lo anterior ha ido bien
+      #     (validación, tests, compilación, auditoría): así el registro refleja lo que se
+      #     publica. Antes, la misma comprobación del paso 8 (incluye ledger/ y learning/,
+      #     y que el registro no se recorte más del 25 %). Si esa comprobación falla se avisa
+      #     y no se guarda esta copia, pero se publica igualmente: la caché del paso 9
+      #     conserva lo descargado. Clave -b: la restaura el job "learn" de esta ejecución.
+      - name: Comprobar el almacén tras el build
+        id: store-check-after
+        if: steps.build-models.outcome == 'success' && steps.store-check.outcome == 'success'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: npx tsx scripts/check-store.ts check --baseline="$RUNNER_TEMP/store-before.json"
+      - name: Avisar si el almacén tras el build no pasó la comprobación
+        if: steps.store-check-after.outcome == 'failure'
+        run: echo "::warning title=Registro en vivo no guardado::El almacén tras el build no pasó check-store; no se guarda en caché esta copia (la del paso 9 conserva los datos descargados)."
+      - name: Guardar caché del almacén tras el build (con el registro en vivo)
+        id: save-after-build
+        if: steps.store-check-after.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: futstat/data-store
+          key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}-b
+
+      # 18. Prefiltro barato del autoajuste semanal (la decisión real la toma
+      #     `npm run learn:tune` en el job "learn"): solo se lanza ese job si la última
+      #     ronda de data-store/learning/tuning-log.json tiene 7 días o más (la misma regla
+      #     que el script, que se ejecuta después y por tanto nunca ve menos días), si no
+      #     hay rondas o no se pueden leer, o si se pidió forzarla en una ejecución manual.
+      #     El resto de pasadas horarias no gastan un runner en él (con un margen menor
+      #     que 7 días se lanzaría cada hora un job que no hace nada y que retrasa la
+      #     siguiente publicación).
+      #     La entrada force_tune la controla quien lanza el workflow: va por env y se
+      #     compara literalmente con "true".
+      - name: Decidir si toca el autoajuste
+        id: tune-due
+        if: steps.save-after-build.outcome == 'success'
+        env:
+          FUTSTAT_FORCE_TUNE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_tune }}
+        run: |
+          if [ "$FUTSTAT_FORCE_TUNE" = "true" ]; then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+            echo "Autoajuste: ronda forzada desde la ejecución manual." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          verdict="$(node -e '
+            const fs = require("fs");
+            let last = NaN;
+            try {
+              const log = JSON.parse(fs.readFileSync("data-store/learning/tuning-log.json", "utf8"));
+              for (const r of Array.isArray(log) ? log : []) {
+                const t = Date.parse(r && r.at);
+                if (Number.isFinite(t)) last = Number.isFinite(last) ? Math.max(last, t) : t;
+              }
+            } catch {}
+            const days = (Date.now() - last) / 86400000;
+            if (!Number.isFinite(days)) console.log("true sin-rondas-legibles");
+            else console.log((days >= 7 ? "true" : "false") + " " + days.toFixed(1) + "-días");
+          ')" || verdict="true error-al-leer"
+          due="${verdict%% *}"
+          [ "$due" = "true" ] || due="false"
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+          echo "Autoajuste: última ronda ${verdict#* } → lanzar el job learn: $due" | tee -a "$GITHUB_STEP_SUMMARY"
+
   deploy:
     name: Publicar en GitHub Pages
     needs: build
@@ -281,3 +456,129 @@ jobs:
         id: deployment
         timeout-minutes: 10
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # Autoajuste semanal campeón/aspirante (pipeline/learning/autotune.ts, regla
+  # pre-registrada): prueba cada semana un turno de parámetros del modelo y solo adopta
+  # un cambio cuando la evidencia estadística dice que mejora las predicciones (IC del
+  # bootstrap por días en la ventana de selección y confirmación en la ventana fresca).
+  # Se ejecuta DESPUÉS de publicar, para no retrasar la web, y solo en main (en otras
+  # ramas deploy se omite y este job también). Solo arranca cuando el prefiltro del
+  # build (paso 18) dice que puede tocar ronda; `npm run learn:tune` decide de verdad
+  # y sale con 0 si no toca o no adopta nada. continue-on-error: un fallo aquí se ve en
+  # rojo en el job pero nunca bloquea ni deshace la publicación. Los parámetros nuevos
+  # se guardan en la caché del almacén (clave -t, la más reciente) y se aplican en la
+  # siguiente publicación (data:build lee data-store/learning/params.json).
+  learn:
+    name: Autoajuste semanal
+    needs: [build, deploy]
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.tune-due == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    # Solo lectura del repositorio (la caché de Actions no necesita permisos del token).
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: futstat
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Preparar Node.js 22
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: futstat/package-lock.json
+
+      - name: Instalar dependencias
+        timeout-minutes: 10
+        run: npm ci --no-audit --no-fund
+
+      # Exactamente el almacén que guardó el build de esta ejecución (clave -b, con los
+      # datos con los que se acaba de publicar). Sin restore-keys: si no está, no se
+      # ajusta nada con un almacén distinto.
+      - name: Restaurar el almacén de este build
+        id: restore-built
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: futstat/data-store
+          key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}-b
+          fail-on-cache-miss: false
+
+      - name: Avisar si falta el almacén
+        if: steps.restore-built.outputs.cache-hit != 'true'
+        run: echo "::warning title=Autoajuste omitido::No se encontró la caché del almacén de este build (futstat-store-…-b); no se ejecuta el autoajuste."
+
+      # Huella del estado del autoajuste antes de la ronda (para saber si cambió) y
+      # resumen del almacén (para comprobarlo después igual que en el build).
+      - name: Huella del estado antes de la ronda
+        id: before
+        if: steps.restore-built.outputs.cache-hit == 'true'
+        timeout-minutes: 5
+        run: |
+          npx tsx scripts/check-store.ts snapshot "$RUNNER_TEMP/learn-store-before.json"
+          if [ -d data-store/learning ]; then
+            hash="$(find data-store/learning -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)"
+          else
+            hash="sin-estado"
+          fi
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Ejecutar el autoajuste (npm run learn:tune)
+        id: tune
+        if: steps.before.outcome == 'success'
+        timeout-minutes: 60
+        env:
+          FUTSTAT_FORCE_TUNE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_tune }}
+        run: |
+          set -o pipefail
+          if [ "$FUTSTAT_FORCE_TUNE" = "true" ]; then
+            npm run learn:tune -- --force | tee "$RUNNER_TEMP/tune.log"
+          else
+            npm run learn:tune | tee "$RUNNER_TEMP/tune.log"
+          fi
+          {
+            echo "### Autoajuste"
+            echo '```'
+            grep -E '^(Autoajuste|AVISO)' "$RUNNER_TEMP/tune.log" | tail -n 5 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: ¿Cambió el estado del autoajuste?
+        id: changed
+        if: steps.tune.outcome == 'success'
+        env:
+          HASH_BEFORE: ${{ steps.before.outputs.hash }}
+        run: |
+          if [ -d data-store/learning ]; then
+            hash="$(find data-store/learning -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)"
+          else
+            hash="sin-estado"
+          fi
+          if [ "$hash" != "$HASH_BEFORE" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "El estado del autoajuste cambió (nueva ronda registrada): se guarda en la caché del almacén."
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "El estado del autoajuste no cambió: no se guarda nada."
+          fi
+
+      # Misma puerta de calidad que en el build (valida también learning/ y ledger/).
+      - name: Comprobar el almacén tras la ronda
+        id: learn-check
+        if: steps.changed.outputs.changed == 'true'
+        timeout-minutes: 5
+        run: npx tsx scripts/check-store.ts check --baseline="$RUNNER_TEMP/learn-store-before.json"
+
+      # Clave -t: la más reciente, así que la siguiente ejecución parte de ella y su
+      # build aplica los parámetros nuevos (y el registro de rondas queda conservado).
+      - name: Guardar caché del almacén con la ronda
+        if: steps.learn-check.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: futstat/data-store
+          key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}-t

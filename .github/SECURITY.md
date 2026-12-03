@@ -92,8 +92,11 @@ soporte.
 **GitHub Actions**
 
 - Cada action está fijada a un SHA de commit completo (con la versión en un comentario).
-- Permisos mínimos: ninguno por defecto; el job de compilación solo puede leer el repositorio y el
-  de despliegue solo puede publicar en Pages (`pages: write` + `id-token: write`).
+- Permisos mínimos: ninguno por defecto; la puerta de frescura (`gate`) solo puede leer la lista de
+  despliegues (`deployments: read`, para recompilar si lo publicado es de un commit anterior) y lee
+  `data/meta.json` de la web pública, los jobs de compilación y de autoajuste (`learn`) solo pueden
+  leer el repositorio y el de despliegue solo puede publicar en Pages (`pages: write` + `id-token: write`).
+  La entrada manual `force_tune` llega a los scripts por `env:` y se compara literalmente con `true`.
 - El token no se guarda en el checkout (`persist-credentials: false`), el proyecto no usa
   secretos propios y los workflows no interpolan datos no confiables dentro de los scripts.
 - Cada paso pesado tiene un tiempo máximo (`timeout-minutes`).

@@ -21,6 +21,7 @@ import type {
 } from '../../src/types/data';
 import { fitEloDrawParams, type DCModel } from '../../src/lib/models';
 import { MODEL, RESULTS_DAYS, UPCOMING_DAYS, type CompetitionConfig } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { CompetitionStore, MatchRecord, PlayerLine } from '../types';
 import {
   buildModelSuite,
@@ -45,7 +46,7 @@ import {
 import { walkForwardDC } from '../analytics/backtest';
 import { eloPercentile } from '../analytics/popularity';
 import { buildStatContext, expectedPairs, projectMatchStats, type StatContext, type StatKey, type TeamStatDists } from '../analytics/projections';
-import { refereeMultipliers, type RefereeMemo } from '../analytics/referee';
+import { refereeMultipliers, refereeOptions, type RefereeMemo } from '../analytics/referee';
 import type { OppFactorCache } from '../analytics/playerFactors';
 import { settleDataOf } from '../analytics/settle';
 import type { XgMap } from '../analytics/teamStats';
@@ -584,7 +585,7 @@ export function fitWalkForwardModels(ctx: BuildContext): { refits: number } {
     if (comp.kind !== 'league') continue;
     const list = ctx.matchesByComp.get(comp.id);
     if (!list?.length) continue;
-    const models = walkForwardDC(list, dc?.xi ?? MODEL.dcXi, ctx.fast ? 14 : 7, {
+    const models = walkForwardDC(list, dc?.xi ?? modelParam('dc.xi', MODEL.dcXi), ctx.fast ? 14 : 7, {
       from: fromIso,
       maxIter: ctx.fast ? 60 : 120,
       windowDays: dc?.windowDays,
@@ -609,7 +610,7 @@ export function fitWalkForwardModels(ctx: BuildContext): { refits: number } {
       if (comp.kind !== 'league') continue;
       const list = (ctx.matchesByComp.get(comp.id) ?? []).filter((m) => Date.parse(m.date) < from);
       if (!list.length) continue;
-      const models = walkForwardDC(list, dc?.xi ?? MODEL.dcXi, ctx.fast ? 14 : 7, {
+      const models = walkForwardDC(list, dc?.xi ?? modelParam('dc.xi', MODEL.dcXi), ctx.fast ? 14 : 7, {
         from: new Date(ctx.pastSeasonsFrom).toISOString(),
         maxIter: ctx.fast ? 60 : 120,
         windowDays: dc?.windowDays,
@@ -874,7 +875,7 @@ export function statMultipliers(ctx: BuildContext, m: MatchRecord, sc: StatConte
   const t = Date.parse(m.date);
   if (!adjust) {
     if (!m.referee?.id) return undefined;
-    const out = refereeMultipliers(m, historyView(ctx.history, Number.isFinite(t) ? t : ctx.now), expectedPairs(m.home.id, m.away.id, sc), MODEL.referee, ctx.refereeMemo);
+    const out = refereeMultipliers(m, historyView(ctx.history, Number.isFinite(t) ? t : ctx.now), expectedPairs(m.home.id, m.away.id, sc), refereeOptions(), ctx.refereeMemo);
     return Object.keys(out).length ? out : undefined;
   }
   const comp = ctx.configById.get(m.compId);

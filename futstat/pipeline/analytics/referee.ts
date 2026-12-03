@@ -23,6 +23,7 @@
  * caché.
  */
 import { MODEL } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { MatchRecord } from '../types';
 import type { HistoryView, PreMatch, StatPairs } from '../experiments/types';
 import { settleDataOf } from './settle';
@@ -39,6 +40,14 @@ export interface RefereeOptions {
   kCards: number;
   /** partidos ficticios del prior de las faltas; ausente = las faltas no se tocan */
   kFouls?: number;
+}
+
+/**
+ * Opciones de producción: MODEL.referee con k de tarjetas y de faltas ajustables (`referee.kCards`, `referee.kFouls`;
+ * campeón del autoajuste semanal, pipeline/learning/params.ts).
+ */
+export function refereeOptions(): RefereeOptions & { kFouls: number } {
+  return { kCards: modelParam('referee.kCards', MODEL.referee.kCards), kFouls: modelParam('referee.kFouls', MODEL.referee.kFouls) };
 }
 
 /** Caché de medias esperadas por (corte, estadística, competición, temporada); null = sin media suficiente. */
@@ -123,7 +132,7 @@ export function refereeMultipliers(
   match: Pick<PreMatch, 'referee'>,
   history: HistoryView,
   base: StatPairs,
-  opts: RefereeOptions = MODEL.referee,
+  opts: RefereeOptions = refereeOptions(),
   memo: RefereeMemo = new Map(),
 ): StatPairs {
   const out: StatPairs = {};

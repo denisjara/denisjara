@@ -2,6 +2,7 @@
  * CLI: data-store/<compId>.json → public/data/*.json (contrato en src/types/data.ts).
  *
  *   npx tsx pipeline/build.ts [--only=laliga,champions] [--fast] [--now=2026-11-03T12:00:00Z] [--out=dir] [--no-sanity] [--allow-stale] [--variant=nombre]
+ *                             [--ledger-dir=dir] [--no-ledger]
  *
  *   --only       publica solo esas competiciones (los modelos se ajustan siempre con todos los stores)
  *   --fast       menos iteraciones (simulación 2.000, re-ajuste walk-forward quincenal) para depurar
@@ -11,6 +12,9 @@
  *   --allow-stale publica aunque la última descarga correcta de ESPN tenga más de 72 h (desarrollo con un almacén viejo)
  *   --variant    (banco de pruebas) publica con la variante pipeline/experiments/<nombre>.ts en lugar de producción;
  *                pensado para revisar los JSON de una variante con --out (no lo uses para public/data)
+ *   --ledger-dir registro en vivo (por defecto data-store/ledger). Solo se ESCRIBE en un build de producción completo
+ *                (sin --only, --fast ni --variant) hacia la salida por defecto, o si se indica --ledger-dir
+ *   --no-ledger  no escribe el registro en vivo (lo lee igualmente para learning.json)
  *
  * Seguridad del equipo: --out solo acepta un directorio inexistente, vacío o con una salida anterior de FutStat (nunca
  * borra contenido ajeno) y un cerrojo impide dos builds a la vez sobre la misma salida.
@@ -23,13 +27,15 @@
  * combinada 6 (la regla del día replicada sobre los tramos walk-forward de alta confianza y del apartado diario) →
  * competiciones (clasificación con forma/xPts/Elo, próximos, resultados, estadísticas, ratings, simulación,
  * jugadores, backtest, insights) → fichas de partido → jugadores → fichas de equipo → valor, alta confianza,
- * pronósticos del día, cuota alta 6+, combinada 6, portada, modelo, meta.
+ * pronósticos del día, cuota alta 6+, combinada 6, aprendizaje (registro en vivo: pipeline/learning/ledger.ts), portada,
+ * modelo, meta.
  *
  * PUERTA DE CALIDAD: todo se escribe en un directorio temporal (`<salida>.tmp`, p. ej. public/data.tmp), se valida
  * con scripts/validate-data.ts (contrato + umbrales de cordura) y SOLO si pasa sustituye a la salida: la versión
  * anterior se aparta a `<salida>.prev`, el temporal se renombra a la salida y la anterior se borra al final (si el
  * renombrado falla se restaura). Si la validación falla, el proceso sale con código 1 y la salida anterior queda
- * intacta. Un build interrumpido se recupera al empezar el siguiente.
+ * intacta. Un build interrumpido se recupera al empezar el siguiente. El registro en vivo de predicciones
+ * (data-store/ledger) se escribe SOLO después de publicar: lo rechazado nunca entra en el historial.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,6 +43,11 @@ import { pathToFileURL } from 'node:url';
 import type { BacktestSummary, CompetitionMeta, MetaFile } from '../src/types/data';
 import { COMPETITIONS, OUTPUT_DIR, ROOT_DIR } from './config';
 import { loadAllStores } from './store';
+import { applyParamsFile, LEARNING_DIR } from './learning/params';
+import { activeOverrides } from './learning/overrides';
+import { readState } from './learning/autotune';
+import { LEDGER_DIR, LedgerSession, ledgerSummaryLine, type LedgerSummary, type PersistReport } from './learning/ledger';
+import { backtestItems, buildLearningFile, homeLearning, type TuningState } from './learning/publish';
 import { computeWalkForward, createContext, type BuildOptions } from './publish/context';
 import { buildCompetition } from './publish/competition';
 import { buildMatchFile } from './publish/matches';
@@ -91,6 +102,18 @@ export interface RunBuildOptions extends BuildOptions {
   longshotHistory?: LongshotHistoryItem[];
   /** validación antes de publicar (por defecto contrato + umbrales de cordura de producción) */
   validate?: ValidateOptions;
+  /**
+   * Aprendizaje (learning.json): registro en vivo y estado del autoajuste. Sin esto (tests) el registro está vacío y en
+   * memoria y no hay rondas de autoajuste.
+   */
+  learning?: {
+    /** directorio del registro en vivo (data-store/ledger) */
+    ledgerDir?: string;
+    /** escribir el registro tras publicar (si no, solo se lee) */
+    writeLedger?: boolean;
+    /** directorio del estado del autoajuste (data-store/learning) */
+    stateDir?: string;
+  };
 }
 
 /** La salida generada no pasó la validación: no se ha publicado nada (la salida anterior sigue intacta). */
@@ -118,6 +141,8 @@ export interface BuildReport {
   valueBets: number;
   /** valores corregidos al sanear el JSON (deberían ser 0) */
   cleaned: CleanStats;
+  /** registro en vivo: actividad de este build y lo escrito tras publicar */
+  ledger: LedgerSummary & { persisted?: PersistReport; persistError?: string };
 }
 
 function packageVersion(): string {
@@ -189,6 +214,13 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
   const combo6 = prepareCombo6(ctx, confidence, daily);
   timer.lap('Combinada 6 (historial)', combo6SummaryLine(combo6));
 
+  // registro en vivo: se carga ahora; las fichas publicadas se anotan al escribirlas y se persiste tras publicar
+  const ledger = new LedgerSession(
+    { dir: opts.learning?.ledgerDir ?? '', write: !!opts.learning?.ledgerDir && !!opts.learning?.writeLedger, log },
+    new Date(ctx.now),
+  );
+  const tuningState: TuningState = opts.learning?.stateDir ? readState(opts.learning.stateDir) : { params: null, log: [] };
+
   const staging = stagingDirFor(outDir);
   assertSafeOutputDir(outDir, ROOT_DIR); // otra vez: pudo cambiar mientras se ajustaban los modelos
   recoverInterruptedSwap(outDir);
@@ -232,10 +264,14 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
     for (const id of ctx.detailIds) {
       const m = ctx.matchById.get(id);
       if (!m) continue;
-      writer.write(`matches/${id}.json`, buildMatchFile(ctx, m));
+      const file = buildMatchFile(ctx, m);
+      writer.write(`matches/${id}.json`, file);
+      ledger.observe(file);
       matchFiles++;
     }
     timer.lap('Fichas de partido', `${matchFiles} archivos`);
+    ledger.finish(ctx);
+    timer.lap('Registro en vivo (congelar y liquidar)', ledgerSummaryLine(ledger.summary()));
 
     // ---- jugadores
     const players = globalPlayerRows(ctx);
@@ -279,9 +315,31 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
     writer.write('longshots.json', longshotFile);
     const combo6File = buildCombo6File(ctx, combo6);
     writer.write('combo6.json', combo6File);
+    const metaFile = buildMetaFile(ctx, metas, teamIndex, { players: players.length, valueBets: bets.length }, packageVersion());
+    const learningFile = buildLearningFile({
+      now: new Date(ctx.now),
+      generatedAt: ctx.refDate,
+      records: ledger.records.values(),
+      backtest: backtestItems(ctx),
+      tuning: tuningState,
+      active: activeOverrides(),
+      builds: ledger.builds,
+      dataUpdatedAt: metaFile.dataUpdatedAt,
+    });
+    writer.write('learning.json', learningFile);
     writer.write(
       'home.json',
-      buildHomeFile(ctx, bets, players, backtest, homeConfidence(ctx, confidence), homeDaily(dailyFile), homeLongshot(longshotFile, ctx.now), homeCombo6(combo6File, ctx.now)),
+      buildHomeFile(
+        ctx,
+        bets,
+        players,
+        backtest,
+        homeConfidence(ctx, confidence),
+        homeDaily(dailyFile),
+        homeLongshot(longshotFile, ctx.now),
+        homeCombo6(combo6File, ctx.now),
+        homeLearning(learningFile),
+      ),
     );
     writer.write(
       'model.json',
@@ -296,9 +354,9 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
         combo6File,
       ),
     );
-    writer.write('meta.json', buildMetaFile(ctx, metas, teamIndex, { players: players.length, valueBets: bets.length }, packageVersion()));
+    writer.write('meta.json', metaFile);
     timer.lap(
-      'Portada, valor, confianza, día, 6+, combinada 6, modelo y meta',
+      'Portada, valor, confianza, día, 6+, combinada 6, aprendizaje, modelo y meta',
       `${bets.length} apuestas de valor, ${confidenceFile.picks.length} picks de alta confianza, ${dailyFile.days.reduce((n, d) => n + d.counts.picks, 0)} picks del día en ${dailyFile.days.length} días, ${longshotFile.days.reduce((n, d) => n + d.bets.length, 0)} apuestas de cuota alta, ${combo6File.days.filter((d) => d.main).length} combinadas 6 · ${combo6SummaryLine(combo6, combo6File)}`,
     );
 
@@ -308,6 +366,19 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
     timer.lap('Validación (contrato y cordura)', `${validation.files} archivos válidos`);
 
     swapDir(staging, outDir);
+
+    // registro en vivo: solo lo publicado entra en el historial (un fallo aquí no deshace la publicación)
+    const ledgerReport: BuildReport['ledger'] = ledger.summary();
+    try {
+      const persisted = ledger.persist();
+      if (persisted) {
+        ledgerReport.persisted = persisted;
+        timer.lap('Registro en vivo (escritura)', `${persisted.written.length} meses escritos, ${persisted.removed.length} eliminados${persisted.skipped.length ? `, ${persisted.skipped.length} ilegibles sin tocar` : ''}`);
+      }
+    } catch (e) {
+      ledgerReport.persistError = (e as Error)?.message ?? String(e);
+      log(`  AVISO: no se pudo escribir el registro en vivo: ${ledgerReport.persistError}`);
+    }
 
     const report: BuildReport = {
       outDir,
@@ -321,6 +392,7 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
       teamFiles: teamIndex.length,
       valueBets: bets.length,
       cleaned: writer.clean,
+      ledger: ledgerReport,
     };
     return report;
   } catch (e) {
@@ -354,7 +426,9 @@ export async function main(args: string[]): Promise<number> {
   const allowStale = argValue(args, 'allow-stale') !== undefined;
   const variantName = argValue(args, 'variant');
   const variant: ModelVariant | undefined = variantName ? await loadVariant(variantName) : undefined;
-  const known = new Set(['only', 'fast', 'now', 'out', 'no-sanity', 'allow-stale', 'variant']);
+  const ledgerDirArg = argValue(args, 'ledger-dir');
+  const noLedger = argValue(args, 'no-ledger') !== undefined;
+  const known = new Set(['only', 'fast', 'now', 'out', 'no-sanity', 'allow-stale', 'variant', 'ledger-dir', 'no-ledger']);
   const unknownArgs = args.filter((a) => !known.has(a.replace(/^--/, '').split('=')[0]));
   if (unknownArgs.length) throw new Error(`Argumentos desconocidos: ${unknownArgs.join(' ')}`);
   if (only) {
@@ -366,6 +440,9 @@ export async function main(args: string[]): Promise<number> {
     `FutStat Lab · build ${now.toISOString()}${fast ? ' (rápido)' : ''}${only ? ` · solo ${only.join(', ')}` : ''}${variant ? ` · variante ${variant.name}` : ''}`,
   );
   const t0 = performance.now();
+  // parámetros ajustados por el autoajuste semanal (data-store/learning/params.json; sin archivo = valores del código)
+  const tuned = applyParamsFile();
+  if (Object.keys(tuned).length) console.log(`  parámetros ajustados: ${Object.entries(tuned).map(([k, v]) => `${k}=${v}`).join(', ')}`);
   const stores = loadAllStores();
   if (!stores.length) {
     console.error('No hay datos en data-store/: ejecuta antes `npm run data:fetch`. No se modifica public/data.');
@@ -381,9 +458,13 @@ export async function main(args: string[]): Promise<number> {
           ...(allowStale ? { maxDataAgeHours: Infinity } : {}),
         },
       };
+  // registro en vivo: se escribe solo en un build de producción completo hacia la salida por defecto (o con --ledger-dir)
+  const ledgerDir = ledgerDirArg ? path.resolve(ledgerDirArg) : LEDGER_DIR;
+  const writeLedger = !noLedger && !variant && !only && !fast && (!!ledgerDirArg || outDir === path.resolve(OUTPUT_DIR));
+  if (!writeLedger) console.log(`  registro en vivo: solo lectura (${noLedger ? '--no-ledger' : variant ? 'variante' : only ? '--only' : fast ? '--fast' : 'salida distinta de la de producción; usa --ledger-dir'})`);
   let r: BuildReport;
   try {
-    r = runBuild({ stores, configs: COMPETITIONS, now, only, fast, outDir, validate, variant });
+    r = runBuild({ stores, configs: COMPETITIONS, now, only, fast, outDir, validate, variant, learning: { ledgerDir, writeLedger, stateDir: LEARNING_DIR } });
   } catch (e) {
     if (e instanceof PublishRejectedError) {
       console.error(`\n✗ ${e.message}.`);

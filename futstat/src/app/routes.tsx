@@ -29,6 +29,7 @@ const PlayersPage = lazyPage(() => import('./pages/PlayersPage'));
 const ValuePage = lazyPage(() => import('./pages/ValuePage'));
 const ConfidencePage = lazyPage(() => import('./pages/ConfidencePage'));
 const ModelPage = lazyPage(() => import('./pages/ModelPage'));
+const LearningPage = lazyPage(() => import('./pages/LearningPage'));
 const NotFoundPage = lazyPage(() => import('./pages/NotFoundPage'));
 
 /** Rutas de la app (HashRouter): /#/c/laliga, /#/m/740001 ... */
@@ -47,6 +48,7 @@ export function AppRoutes() {
       <Route path="/valor" element={<ValuePage />} />
       <Route path="/confianza" element={<ConfidencePage />} />
       <Route path="/modelo" element={<ModelPage />} />
+      <Route path="/aprendizaje" element={<LearningPage />} />
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
   );

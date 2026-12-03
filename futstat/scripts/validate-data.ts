@@ -13,7 +13,9 @@
  * (confidence.json), pronósticos del día (daily.json) y cuota alta 6+ (longshots.json: cuota >= mínimo, prob en (0, 1),
  * cuota justa = 1/p, combinadas de partidos distintos con prob = producto, EV = p·cuota − 1, regla diaria, récord y aviso +18)
  * y combinada 6 (combo6.json: regla publicada —patas, categorías, banda de probabilidad, ventana de cuota—, productos,
- * cuotas estimadas marcadas y coherentes, historial con Wilson y aviso +18).
+ * cuotas estimadas marcadas y coherentes, historial con Wilson y aviso +18). Aprendizaje (learning.json: registro en vivo y
+ * backtest por separado, puntuaciones acotadas, n coherentes, veredictos de tendencia coherentes con su intervalo, rondas
+ * de autoajuste ordenadas y adopciones solo con mejora significativa) y su bloque de portada.
  * Umbrales de cordura (desactivables con --no-sanity): suficientes competiciones con datos, partidos analizados,
  * algún partido próximo o reciente en la portada y tamaño total razonable — para no publicar datos degenerados.
  * Sale con código 1 si hay errores.
@@ -1878,6 +1880,293 @@ const homeCombo6 = obj({ date: dayStr, combo: combo6Combo }, {}, (v, at, c) => {
   if (b && b.scope !== 'todas') fail(c, `${at}.combo`, 'la portada anuncia la combinada del día (ámbito «todas»)');
 });
 
+
+// ---------------------------------------------------------------------------
+// Aprendizaje (learning.json y HomeFile.learning)
+// ---------------------------------------------------------------------------
+
+const LEARNING_DECISIONS = ['adoptado', 'rechazado', 'sin datos'] as const;
+const LEARNING_VERDICTS = ['mejora', 'empeora', 'sin cambio claro', 'sin datos'] as const;
+const isoWeekStr = str({ pattern: /^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/ });
+
+/** Sub-bloque con n ≤ n total. */
+function subN(v: Record<string, unknown>, key: string, at: string, c: Ctx): void {
+  const x = v[key];
+  if (isObj(x) && typeof x.n === 'number' && typeof v.n === 'number' && x.n > v.n) fail(c, `${at}.${key}.n`, `${x.n} > n total ${v.n}`);
+}
+
+const learningScoresFields = {
+  req: { n: num({ min: 1, int: true }), accuracy: prob, rps: num({ min: 0, max: 1 }), brier: num({ min: 0, max: 2 }), logLoss: nonNeg },
+  opt: {
+    market: obj({ n: num({ min: 1, int: true }), rps: num({ min: 0, max: 1 }), accuracy: prob, modelRps: num({ min: 0, max: 1 }), modelAccuracy: prob }),
+    ou25: obj({ n: num({ min: 1, int: true }), brier: num({ min: 0, max: 1 }), accuracy: prob }),
+    btts: obj({ n: num({ min: 1, int: true }), brier: num({ min: 0, max: 1 }), accuracy: prob }),
+    corners: obj({ n: num({ min: 1, int: true }), brier: num({ min: 0, max: 1 }) }),
+    cards: obj({ n: num({ min: 1, int: true }), brier: num({ min: 0, max: 1 }) }),
+  },
+};
+function learningScoresRefine(v: Record<string, unknown>, at: string, c: Ctx): void {
+  for (const k of ['market', 'ou25', 'btts', 'corners', 'cards']) subN(v, k, at, c);
+}
+const learningScores = obj(learningScoresFields.req, learningScoresFields.opt, learningScoresRefine);
+
+const learningWeek = obj(
+  { ...learningScoresFields.req, week: isoWeekStr, from: dayStr, to: dayStr },
+  learningScoresFields.opt,
+  (v, at, c) => {
+    learningScoresRefine(v, at, c);
+    const from = Date.parse(`${String(v.from)}T00:00:00Z`);
+    const to = Date.parse(`${String(v.to)}T00:00:00Z`);
+    if (Number.isFinite(from) && new Date(from).getUTCDay() !== 1) fail(c, `${at}.from`, `${String(v.from)} no es lunes`);
+    if (Number.isFinite(from) && Number.isFinite(to) && to - from !== 6 * 86_400_000) fail(c, `${at}.to`, 'la semana no acaba 6 días después del lunes');
+  },
+);
+
+/** Semanas: la más reciente primero, sin repetir, máx. 26. */
+function learningWeeks(): Check {
+  return (v, at, c) => {
+    arr(learningWeek, { max: 26 })(v, at, c);
+    if (!Array.isArray(v)) return;
+    const weeks = v.map((w) => (isObj(w) ? String(w.from) : ''));
+    for (let i = 1; i < weeks.length; i++) if (!(weeks[i] < weeks[i - 1])) {
+      fail(c, at, 'semanas no ordenadas de la más reciente a la más antigua (o repetidas)');
+      break;
+    }
+  };
+}
+
+const learningVersion = obj(
+  { ...learningScoresFields.req, version: str({ nonEmpty: true, pattern: /^[A-Za-z0-9._-]{1,40}\+[A-Za-z0-9._-]{1,40}$/ }), code: str({ nonEmpty: true }), params: str({ nonEmpty: true }), from: dayStr, to: dayStr },
+  learningScoresFields.opt,
+  (v, at, c) => {
+    learningScoresRefine(v, at, c);
+    if (`${String(v.code)}+${String(v.params)}` !== v.version) fail(c, `${at}.version`, 'no es «código+parámetros»');
+    if (String(v.from) > String(v.to)) fail(c, at, 'from posterior a to');
+  },
+);
+
+const calibrationBin = obj({ from: prob, to: prob, predicted: prob, observed: prob, n: num({ min: 1, int: true }) }, {}, (v, at, c) => {
+  if (!((v.from as number) < (v.to as number))) fail(c, at, 'tramo con from >= to');
+});
+
+const trendWindow = obj({ from: dayStr, to: dayStr, n: count, value: num() });
+const learningTrend = obj(
+  {
+    metric: str({ oneOf: ['rps', 'rpsVsMarket'] }),
+    label: str({ nonEmpty: true }),
+    recent: trendWindow,
+    previous: trendWindow,
+    verdict: str({ oneOf: LEARNING_VERDICTS }),
+    text: str({ nonEmpty: true }),
+  },
+  { diff: num(), ciLow: num(), ciHigh: num() },
+  (v, at, c) => {
+    const lo = v.ciLow as number | undefined;
+    const hi = v.ciHigh as number | undefined;
+    const has = typeof v.diff === 'number';
+    if (v.verdict === 'sin datos') {
+      if (has || lo !== undefined || hi !== undefined) fail(c, at, '«sin datos» con diferencia o intervalo');
+      return;
+    }
+    if (!has || typeof lo !== 'number' || typeof hi !== 'number') return fail(c, at, `veredicto «${String(v.verdict)}» sin diferencia e intervalo`);
+    if (lo > hi) fail(c, at, 'ciLow > ciHigh');
+    if (v.verdict === 'mejora' && !(hi < 0)) fail(c, at, '«mejora» con el intervalo sin quedar por debajo de 0');
+    if (v.verdict === 'empeora' && !(lo > 0)) fail(c, at, '«empeora» con el intervalo sin quedar por encima de 0');
+    if (v.verdict === 'sin cambio claro' && (hi < 0 || lo > 0)) fail(c, at, '«sin cambio claro» con un intervalo que excluye el 0');
+  },
+);
+
+const learningLive = obj(
+  {
+    kind: str({ oneOf: ['en-vivo'] }),
+    label: str({ nonEmpty: true }),
+    records: count,
+    settled: count,
+    pending: count,
+    weeks: learningWeeks(),
+    byVersion: arr(learningVersion, { max: 12 }),
+    calibration: obj({ x12: arr(calibrationBin, { max: 10 }), ou25: arr(calibrationBin, { max: 10 }) }),
+    trend: arr(learningTrend, { max: 4 }),
+  },
+  { since: iso, totals: learningScores, last7: learningScores },
+  (v, at, c) => {
+    const settled = v.settled as number;
+    if ((v.settled as number) + (v.pending as number) !== v.records) fail(c, at, `settled (${String(v.settled)}) + pending (${String(v.pending)}) ≠ records (${String(v.records)})`);
+    const totals = isObj(v.totals) ? v.totals : undefined;
+    if (settled > 0 && !totals) fail(c, at, 'hay registros liquidados pero no totals');
+    if (!settled && totals) fail(c, at, 'totals sin registros liquidados');
+    if (totals && totals.n !== settled) fail(c, `${at}.totals.n`, `${String(totals.n)} ≠ settled ${settled}`);
+    if ((v.records as number) > 0 && !v.since) fail(c, at, 'registros sin «since»');
+    const sumN = (xs: unknown) => (Array.isArray(xs) ? xs.reduce((s: number, x) => s + (isObj(x) && typeof x.n === 'number' ? x.n : 0), 0) : 0);
+    if (sumN(v.weeks) > settled) fail(c, `${at}.weeks`, `suma de n (${sumN(v.weeks)}) > settled (${settled})`);
+    if (sumN(v.byVersion) > settled) fail(c, `${at}.byVersion`, `suma de n (${sumN(v.byVersion)}) > settled (${settled})`);
+    if (isObj(v.last7) && typeof v.last7.n === 'number' && v.last7.n > settled) fail(c, `${at}.last7.n`, '> settled');
+    const cal = isObj(v.calibration) ? v.calibration : {};
+    const calN = sumN(cal.x12);
+    if (calN !== 3 * settled) fail(c, `${at}.calibration.x12`, `n total ${calN} ≠ 3 × settled (${3 * settled})`);
+  },
+);
+
+const learningBacktest = obj({ kind: str({ oneOf: ['reconstruido'] }), label: str({ nonEmpty: true }), weeks: learningWeeks() }, { totals: learningScores });
+
+const learningWindow = obj({ n: count }, { delta: num(), ciLow: num(), ciHigh: num() }, (v, at, c) => {
+  if ((v.ciLow === undefined) !== (v.ciHigh === undefined)) fail(c, at, 'intervalo incompleto');
+  if (typeof v.ciLow === 'number' && typeof v.ciHigh === 'number' && v.ciLow > v.ciHigh) fail(c, at, 'ciLow > ciHigh');
+});
+
+const learningChallenger = obj(
+  {
+    paramId: str({ nonEmpty: true }),
+    label: str({ nonEmpty: true }),
+    from: num(),
+    to: num(),
+    fromText: str({ nonEmpty: true }),
+    toText: str({ nonEmpty: true }),
+    target: str(),
+    select: learningWindow,
+    fresh: learningWindow,
+    worse: arr(str({ nonEmpty: true }), { max: 30 }),
+    decision: str({ oneOf: LEARNING_DECISIONS }),
+    reason: str(),
+  },
+  {},
+  (v, at, c) => {
+    if (v.from === v.to) fail(c, at, 'aspirante igual al campeón');
+    if (v.decision !== 'adoptado') return;
+    const sel = isObj(v.select) ? v.select : {};
+    const fr = isObj(v.fresh) ? v.fresh : {};
+    // IC alto < 0 en la regla; publicado con 5 decimales, un IC alto de −0,000004 se lee 0: se admite ≤ 0
+    if (!(typeof sel.ciHigh === 'number' && sel.ciHigh <= 0)) fail(c, at, '«adoptado» sin mejora significativa en la selección (IC alto < 0)');
+    if (!(typeof fr.delta === 'number' && fr.delta <= 0)) fail(c, at, '«adoptado» con la ventana fresca peor o sin dato');
+    if (Array.isArray(v.worse) && v.worse.length) fail(c, at, '«adoptado» con métricas significativamente peores');
+  },
+);
+
+const learningRoundCheck = obj(
+  {
+    id: str({ nonEmpty: true }),
+    at: iso,
+    slot: num({ min: 0, int: true }),
+    windows: obj({ select: obj({ from: iso, to: iso, n: count }), fresh: obj({ from: iso, to: iso, n: count }) }),
+    tested: arr(learningChallenger, { max: 40 }),
+    adopted: arr(str({ nonEmpty: true }), { max: 40 }),
+    seconds: nonNeg,
+  },
+  {},
+  (v, at, c) => {
+    const adopted = Array.isArray(v.tested) ? v.tested.filter((t) => isObj(t) && t.decision === 'adoptado') : [];
+    if (Array.isArray(v.adopted) && v.adopted.length !== adopted.length) fail(c, `${at}.adopted`, `${v.adopted.length} adopciones ≠ ${adopted.length} aspirantes «adoptado»`);
+    const perParam = new Map<string, number>();
+    for (const t of adopted) perParam.set(String((t as Record<string, unknown>).paramId), (perParam.get(String((t as Record<string, unknown>).paramId)) ?? 0) + 1);
+    for (const [id, n] of perParam) if (n > 1) fail(c, at, `${n} adopciones del parámetro ${id} en la misma ronda`);
+  },
+);
+
+const learningTuningCheck = obj(
+  {
+    params: arr(
+      obj(
+        {
+          id: str({ nonEmpty: true }),
+          label: str({ nonEmpty: true }),
+          description: str({ nonEmpty: true }),
+          value: num(),
+          default: num(),
+          valueText: str({ nonEmpty: true }),
+          defaultText: str({ nonEmpty: true }),
+          tuned: bool,
+          slot: num({ min: 0, int: true }),
+        },
+        {},
+        (v, at, c) => {
+          if (v.tuned !== (v.value !== v.default)) fail(c, `${at}.tuned`, 'no coincide con value ≠ default');
+        },
+      ),
+      { min: 1, max: 100 },
+    ),
+    rounds: arr(learningRoundCheck, { max: 12 }),
+    history: arr(obj({ at: iso, paramId: str({ nonEmpty: true }), label: str({ nonEmpty: true }), from: num(), to: num(), roundId: str({ nonEmpty: true }) }), { max: 50 }),
+    nextParams: arr(str({ nonEmpty: true }), { max: 20 }),
+    rule: arr(str({ nonEmpty: true }), { min: 1 }),
+  },
+  { nextDue: iso },
+  (v, at, c) => {
+    const ids = Array.isArray(v.params) ? v.params.map((p) => (isObj(p) ? p.id : undefined)) : [];
+    if (new Set(ids).size !== ids.length) fail(c, `${at}.params`, 'ids repetidos');
+    if (Array.isArray(v.nextParams)) for (const id of v.nextParams) if (!ids.includes(id)) fail(c, `${at}.nextParams`, `parámetro desconocido ${String(id)}`);
+    const rounds = Array.isArray(v.rounds) ? v.rounds.filter(isObj) : [];
+    for (let i = 1; i < rounds.length; i++) if (!(Date.parse(String(rounds[i].at)) <= Date.parse(String(rounds[i - 1].at)))) {
+      fail(c, `${at}.rounds`, 'rondas no ordenadas de la más reciente a la más antigua');
+      break;
+    }
+    if (new Set(rounds.map((r) => r.id)).size !== rounds.length) fail(c, `${at}.rounds`, 'ids de ronda repetidos');
+    for (const r of rounds) for (const t of Array.isArray(r.tested) ? r.tested.filter(isObj) : []) if (!ids.includes(t.paramId)) fail(c, `${at}.rounds`, `ronda ${String(r.id)}: parámetro desconocido ${String(t.paramId)}`);
+  },
+);
+
+const learningUpdates = obj(
+  { generatedAt: iso, recentBuilds: arr(iso, { max: 48 }) },
+  { dataUpdatedAt: iso, medianGapHours: nonNeg, maxGapHours: nonNeg },
+  (v, at, c) => {
+    const b = Array.isArray(v.recentBuilds) ? v.recentBuilds.map((x) => Date.parse(String(x))) : [];
+    for (let i = 1; i < b.length; i++) if (!(b[i] < b[i - 1])) {
+      fail(c, `${at}.recentBuilds`, 'no ordenados del más reciente al más antiguo (o repetidos)');
+      break;
+    }
+    if (typeof v.medianGapHours === 'number' && typeof v.maxGapHours === 'number' && v.maxGapHours + 1e-9 < v.medianGapHours) fail(c, at, 'maxGapHours < medianGapHours');
+    if ((v.medianGapHours === undefined) !== (v.maxGapHours === undefined)) fail(c, at, 'medianGapHours y maxGapHours van juntos');
+  },
+);
+
+const learningFile = obj(
+  {
+    generatedAt: iso,
+    live: learningLive,
+    backtest: learningBacktest,
+    tuning: learningTuningCheck,
+    updates: learningUpdates,
+    links: arr(obj({ label: str({ nonEmpty: true }), route: str({ pattern: /^\/[a-z0-9/-]*$/ }), description: str({ nonEmpty: true }) }), { max: 20 }),
+    notes: arr(str({ nonEmpty: true }), { min: 1, max: 20 }),
+  },
+  {},
+  (v, at, c) => {
+    if (isObj(v.updates) && v.updates.generatedAt !== v.generatedAt) fail(c, `${at}.updates.generatedAt`, 'distinto de generatedAt');
+    const gen = Date.parse(String(v.generatedAt));
+    const builds = isObj(v.updates) && Array.isArray(v.updates.recentBuilds) ? v.updates.recentBuilds : [];
+    if (builds.some((b) => Date.parse(String(b)) > gen + 60_000)) fail(c, `${at}.updates.recentBuilds`, 'build posterior a generatedAt');
+    const live = isObj(v.live) ? v.live : {};
+    if (Array.isArray(live.weeks) && live.weeks.some((w) => isObj(w) && Date.parse(`${String(w.from)}T00:00:00Z`) > gen)) fail(c, `${at}.live.weeks`, 'semana futura');
+  },
+);
+
+/** Valida un learning.json suelto (tests y herramientas): errores del contrato y de coherencia. */
+export function validateLearningFile(v: unknown): string[] {
+  const c: Ctx = { file: 'learning.json', errors: [], detailRefs: [], compRefs: [] };
+  noNulls(v, '$', c);
+  learningFile(v, '$', c);
+  return c.errors;
+}
+
+const homeLearningCheck = obj(
+  { settled: count },
+  {
+    live7: obj(
+      { n: num({ min: 1, int: true }), accuracy: prob, rps: num({ min: 0, max: 1 }) },
+      { marketN: num({ min: 1, int: true }), marketAccuracy: prob, modelAccuracyOnMarket: prob },
+      (v, at, c) => {
+        if (typeof v.marketN === 'number' && v.marketN > (v.n as number)) fail(c, at, 'marketN > n');
+        if ((v.marketN === undefined) !== (v.marketAccuracy === undefined) || (v.marketN === undefined) !== (v.modelAccuracyOnMarket === undefined)) fail(c, at, 'cifras del mercado incompletas');
+      },
+    ),
+    lastRound: obj({ id: str({ nonEmpty: true }), at: iso, adopted: count, tested: count, text: str({ nonEmpty: true }) }, {}, (v, at, c) => {
+      if ((v.adopted as number) > (v.tested as number)) fail(c, at, 'adopted > tested');
+    }),
+  },
+  (v, at, c) => {
+    if (isObj(v.live7) && (v.live7.n as number) > (v.settled as number)) fail(c, at, 'live7.n > settled');
+  },
+);
+
 const homeFile = obj(
   {
     generatedAt: iso,
@@ -1900,6 +2189,7 @@ const homeFile = obj(
     daily: homeDaily,
     longshot: homeLongshot,
     combo6: homeCombo6,
+    learning: homeLearningCheck,
     confidenceHeadline: obj(
       { hitRate: prob, picks: num({ min: 1, int: true }), hits: count, from: iso, to: iso },
       { upcoming: count, wilsonLow: prob, wilsonHigh: prob, baselineRate: prob, avgFairOdds: num({ min: 1 }) },
@@ -1983,7 +2273,7 @@ export interface ValidateOptions {
   partial?: boolean;
 }
 
-const ROOT_FILES = new Set(['meta.json', 'home.json', 'players.json', 'value.json', 'model.json', 'confidence.json', 'daily.json', 'longshots.json', 'combo6.json']);
+const ROOT_FILES = new Set(['meta.json', 'home.json', 'players.json', 'value.json', 'model.json', 'confidence.json', 'daily.json', 'longshots.json', 'combo6.json', 'learning.json']);
 const SUB_DIRS = new Set(['competitions', 'matches', 'teams']);
 const SAFE_FILE = /^[A-Za-z0-9_-]{1,40}\.json$/;
 
@@ -2091,6 +2381,22 @@ export function validateDataDir(dir: string = OUTPUT_DIR, opts: ValidateOptions 
     const d = (combo6.days ?? []).find((x) => x?.date === hc.date);
     if (!d) c.errors.push(`home.json: combo6.date ${String(hc.date)} ausente de combo6.json`);
     else if (d.main?.id !== hc.combo?.id) c.errors.push(`home.json: combo6.combo (${String(hc.combo?.id)}) no es la combinada del día en combo6.json`);
+  }
+
+  const learning = check('learning.json', learningFile) as
+    | { generatedAt?: string; live?: { settled?: number; last7?: { n?: number } }; tuning?: { rounds?: { id?: string; adopted?: unknown[] }[] } }
+    | undefined;
+  // portada ↔ learning.json: las mismas cifras
+  const hlr = (home as Record<string, unknown> | undefined)?.learning as
+    | { settled?: number; live7?: { n?: number }; lastRound?: { id?: string; adopted?: number } }
+    | undefined;
+  if (learning && meta?.generatedAt && learning.generatedAt !== meta.generatedAt) c.errors.push('learning.json: generatedAt distinto del de meta.json');
+  if (hlr && learning) {
+    if (hlr.settled !== learning.live?.settled) c.errors.push(`home.json: learning.settled ${String(hlr.settled)} ≠ live.settled de learning.json (${String(learning.live?.settled)})`);
+    if ((hlr.live7?.n ?? 0) !== (learning.live?.last7?.n ?? 0)) c.errors.push('home.json: learning.live7 no coincide con live.last7 de learning.json');
+    const r0 = learning.tuning?.rounds?.[0];
+    if ((hlr.lastRound?.id ?? '') !== (r0?.id ?? '')) c.errors.push('home.json: learning.lastRound no es la última ronda de learning.json');
+    else if (hlr.lastRound && r0 && hlr.lastRound.adopted !== (r0.adopted ?? []).length) c.errors.push('home.json: learning.lastRound.adopted no coincide con learning.json');
   }
 
   const compFiles = listJson(dir, 'competitions');

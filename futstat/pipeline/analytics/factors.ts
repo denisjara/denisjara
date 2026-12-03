@@ -29,13 +29,13 @@ import type {
   MatchFactors,
   PlayerProp,
 } from '../../src/types/data';
-import { MODEL, type CompetitionConfig } from '../config';
+import type { CompetitionConfig } from '../config';
 import type { MatchRecord, PlayerLine } from '../types';
 import type { HistoryView, PreMatch } from '../experiments/types';
 import { tieState } from '../experiments/stakes/legs';
 import { isRegularRound, matchStakes, STAKES_LEAGUES } from '../experiments/stakes/table';
 import { FORM_MAX_DAYS, FORM_MIN, FORM_N, goalForm, xgOf } from '../experiments/form/features';
-import { refereeRatio, type RefereeMemo } from './referee';
+import { refereeOptions, refereeRatio, type RefereeMemo } from './referee';
 import { PRODUCTION_MINUTES_FACTOR, recentLines, REGULAR_GAMES, teamAbsences, type AbsenceKind } from './availability';
 import { teamGamesFromLines } from './players';
 import { computeStandingsFromMatches } from './teamStats';
@@ -92,8 +92,9 @@ export function refereeFactor(i: Pick<MatchFactorsInput, 'match' | 'history' | '
   const ref = i.match.referee;
   if (!ref?.id || !ref.name?.trim()) return { status: 'no publicado', usedInModel: false };
   const memo = i.refereeMemo ?? new Map();
-  const cards = refereeRatio(i.match, i.history, 'cards', MODEL.referee.kCards, memo);
-  const fouls = refereeRatio(i.match, i.history, 'fouls', MODEL.referee.kFouls, memo);
+  const k = refereeOptions();
+  const cards = refereeRatio(i.match, i.history, 'cards', k.kCards, memo);
+  const fouls = refereeRatio(i.match, i.history, 'fouls', k.kFouls, memo);
   const out: FactorReferee = {
     status: 'conocido',
     name: ref.name.trim(),

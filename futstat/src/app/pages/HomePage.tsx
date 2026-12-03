@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, ArrowRight, BadgePercent, CalendarCheck, CalendarClock, Check, Dices, Flame, History, Radio, ShieldCheck, Target, Ticket, TrendingDown, TrendingUp, Users, X, Zap } from 'lucide-react';
+import { Activity, ArrowRight, BadgePercent, CalendarCheck, CalendarClock, Check, Dices, Flame, GraduationCap, History, Radio, ShieldCheck, Target, Ticket, TrendingDown, TrendingUp, Users, X, Zap } from 'lucide-react';
 import type { ConfidencePick, HomeFile, MatchSummary, PlayerSeasonRow, ValuePick } from '../../types/data';
 import { useHome, useMeta } from '../lib/data';
 import { pickMarketLabel, pickSelection } from '../lib/picks';
@@ -548,6 +548,89 @@ function RecentResults({ matches }: { matches: MatchSummary[] }) {
 }
 
 // ---------------------------------------------------------------------------
+// Aprendizaje (avance de /aprendizaje)
+// ---------------------------------------------------------------------------
+function LearningTeaser({ learning }: { learning: NonNullable<HomeFile['learning']> }) {
+  const l7 = learning.live7;
+  const r = learning.lastRound;
+  return (
+    <Section
+      id="aprendizaje"
+      eyebrow="Registro en vivo · últimos 7 días"
+      title="¿Mejora el modelo?"
+      icon={<GraduationCap />}
+      moreTo="/aprendizaje"
+      moreLabel="Aprendizaje"
+      description="Predicciones guardadas antes de cada partido, comparadas con el mercado, y la revisión semanal de los ajustes del modelo."
+    >
+      <Card pad="none" className="overflow-hidden">
+        <div className="grid gap-4 px-3 py-3 sm:px-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] md:items-center">
+          {l7 ? (
+            <div className="grid grid-cols-3 gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">Acierto 1X2</div>
+                <div className="font-display text-[28px] font-extrabold leading-none text-ink-1">{pct(l7.accuracy, 1)}</div>
+                <div className="text-2xs text-ink-3">{plural(l7.n, 'partido')}</div>
+              </div>
+              {l7.marketN && l7.marketAccuracy !== undefined && l7.modelAccuracyOnMarket !== undefined ? (
+                <div className="col-span-2 min-w-0 rounded-lg border border-line bg-surface-2/60 px-2.5 py-1.5">
+                  <div className="truncate text-[10px] font-semibold uppercase tracking-wider text-ink-3">Mismos {int(l7.marketN)} con cuota</div>
+                  <div className="flex flex-wrap items-baseline gap-x-4 gap-y-0.5">
+                    <span className="whitespace-nowrap">
+                      <span className="font-display text-[22px] font-extrabold leading-tight text-ink-1">{pct(l7.modelAccuracyOnMarket, 1)}</span>
+                      <span className="ml-1 text-[11px] text-ink-3">modelo</span>
+                    </span>
+                    <span className="whitespace-nowrap">
+                      <span className="font-display text-[22px] font-extrabold leading-tight text-ink-2">{pct(l7.marketAccuracy, 1)}</span>
+                      <span className="ml-1 text-[11px] text-ink-3">mercado</span>
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="col-span-2 min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">RPS</div>
+                  <div className="font-display text-[28px] font-extrabold leading-none text-ink-1">{num(l7.rps, 3)}</div>
+                  <div className="text-2xs text-ink-3">menos es mejor</div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-[13px] leading-relaxed text-ink-2">
+              {learning.settled
+                ? `Esta semana no hay partidos liquidados en el registro en vivo (${int(learning.settled)} en total).`
+                : 'El registro en vivo acaba de empezar: las predicciones se guardan antes de cada partido y aparecerán aquí en cuanto haya resultados.'}
+            </p>
+          )}
+          <div className="min-w-0 text-[13px] text-ink-2">
+            {r ? (
+              <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">Última revisión · {shortDate(r.at)}</div>
+                <p className="mt-0.5 leading-relaxed">
+                  {r.adopted ? (
+                    <span className="font-semibold text-pos">{r.adopted === 1 ? '1 cambio adoptado' : `${int(r.adopted)} cambios adoptados`}</span>
+                  ) : (
+                    <span className="font-semibold text-ink-1">Ningún cambio</span>
+                  )}{' '}
+                  de {plural(r.tested, 'prueba')}: {r.adopted ? 'mejoró con evidencia y se confirmó en partidos nuevos.' : 'ninguna mejoró con evidencia suficiente, así que no se toca nada.'}
+                </p>
+              </>
+            ) : (
+              <p>La primera revisión semanal de los ajustes todavía no se ha hecho.</p>
+            )}
+          </div>
+        </div>
+        <div className="border-t border-line px-3 py-2 sm:px-4">
+          <Link to="/aprendizaje" className="btn-ghost -mx-2.5">
+            Ver el registro en vivo y las revisiones del modelo
+            <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </Link>
+        </div>
+      </Card>
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Página
 // ---------------------------------------------------------------------------
 export default function HomePage() {
@@ -670,6 +753,12 @@ export default function HomePage() {
       <Section id="resultados" eyebrow="Últimas 48 horas" title="Resultados recientes" icon={<History />} description="Marcadores finales y si el pronóstico 1X2 del modelo (resultado más probable) acertó.">
         <RecentResults matches={home.recent} />
       </Section>
+
+      {home.learning && (
+        <SafeBlock label="Aprendizaje">
+          <LearningTeaser learning={home.learning} />
+        </SafeBlock>
+      )}
 
       <Disclaimer />
     </div>

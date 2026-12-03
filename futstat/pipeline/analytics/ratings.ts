@@ -12,6 +12,7 @@
  */
 import { Elo, fitDixonColes, fitEloDrawParams, type DCMatch, type DCModel } from '../../src/lib/models';
 import { MODEL, type CompetitionConfig } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { CompetitionStore, MatchRecord } from '../types';
 import type { DcHooks, EloHooks, ModelVariant } from '../experiments/types';
 
@@ -267,8 +268,8 @@ export function buildElo(
   const hk = opts.hooks;
   const tierOffset = hk?.tierOffset ?? MODEL.eloTierOffset;
   const elo = new Elo({
-    k: hk?.k ?? MODEL.eloK,
-    homeAdv: hk?.homeAdv ?? MODEL.eloHomeAdv,
+    k: hk?.k ?? modelParam('elo.k', MODEL.eloK),
+    homeAdv: hk?.homeAdv ?? modelParam('elo.homeAdv', MODEL.eloHomeAdv),
     init: MODEL.eloInit,
     ...(hk?.goalMultiplier ? { goalMultiplier: hk.goalMultiplier } : {}),
   });
@@ -385,7 +386,7 @@ export function fitLeagueModels(
       s.compId,
       fitDixonColes(ms, {
         refDate,
-        xi: hooks?.xi ?? MODEL.dcXi,
+        xi: hooks?.xi ?? modelParam('dc.xi', MODEL.dcXi),
         ...(hooks?.priorWeight !== undefined ? { priorWeight: hooks.priorWeight } : {}),
       }),
     );

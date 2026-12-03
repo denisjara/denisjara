@@ -565,7 +565,7 @@ export function HowItsBuilt({ file }: { file: Combo6File }) {
       conjunta más alta (las patas son de partidos distintos: se multiplican).
     </>,
     <>
-      <strong className="font-semibold text-ink-1">Cada 3 horas.</strong> Se recalcula en cada actualización de datos con los partidos que aún no han empezado. Además, para
+      <strong className="font-semibold text-ink-1">Aprox. cada hora.</strong> Se recalcula en cada actualización de datos con los partidos que aún no han empezado. Además, para
       Champions, Europa League, Conference, Libertadores y Sudamericana se arma una con solo esa competición cuando tiene al menos 5 partidos con patas.
     </>,
   ];

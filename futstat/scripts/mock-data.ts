@@ -15,6 +15,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPETITION_BY_ID, MODEL } from '../pipeline/config';
 import { findValueBets } from '../pipeline/analytics/value';
+import { homeLearning } from '../pipeline/learning/publish';
+import { mockLearningFile } from './mock-learning';
 import { buildMatchFactors, teamAbsenceList } from '../pipeline/analytics/factors';
 import { historyView, type HistorySource } from '../pipeline/experiments/history';
 import type { MatchRecord, PlayerLine } from '../pipeline/types';
@@ -3024,6 +3026,17 @@ write('longshots.json', longshotsFile);
     files--;
     write('home.json', homeFile);
   }
+}
+
+// --- Aprendizaje (learning.json + home.learning): registro en vivo sintético, backtest, dos rondas de autoajuste (una
+// con una adopción y otra sin ninguna) y builds casi horarios. Al FINAL: no cambia ningún archivo generado antes.
+{
+  const learning = mockLearningFile(NOW, { generatedAt: GENERATED_AT });
+  write('learning.json', learning);
+  homeFile.learning = homeLearning(learning);
+  bytes -= fs.statSync(path.join(OUT, 'home.json')).size;
+  files--;
+  write('home.json', homeFile);
 }
 
 console.log(

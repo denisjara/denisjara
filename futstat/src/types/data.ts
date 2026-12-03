@@ -29,6 +29,7 @@
  *  public/data/longshots.json                -> LongshotFile     (high-odds bets >= 6: accumulators and singles)
  *  public/data/combo6.json                   -> Combo6File       ("Combinada 6": most probable mixed-market accumulator at odds ~6)
  *  public/data/confidence.json               -> ConfidenceFile   (high-confidence picks + honest out-of-sample record)
+ *  public/data/learning.json                 -> LearningFile     ("Aprendizaje": live prediction ledger, weekly tuning, updates)
  */
 
 // ---------------------------------------------------------------------------
@@ -1100,6 +1101,8 @@ export interface HomeFile {
   longshot?: { date: string; bets: number; best?: LongshotBet };
   /** (optional addition) "Combinada 6" teaser: main combo of today (or of the next day with one), from combo6.json */
   combo6?: { date: string; combo: Combo6Combo };
+  /** (optional addition) "Aprendizaje" teaser: live 7-day record vs the market and last tuning decision (learning.json) */
+  learning?: HomeLearning;
   confidenceHeadline?: {
     hitRate: number;
     /** resolved holdout picks */
@@ -1515,4 +1518,213 @@ export interface Combo6File {
   history: Combo6History;
   /** Spanish warning shown prominently (+18, no ROI: most legs have no real price, the margin compounds) */
   note: string;
+}
+
+// ---------------------------------------------------------------------------
+// Aprendizaje (public/data/learning.json y HomeFile.learning)
+// ---------------------------------------------------------------------------
+//
+// Two series that are NEVER mixed:
+//  - 'en-vivo': the live ledger (data-store/ledger/<YYYY-MM>.json). Every build records the probabilities published
+//    for each scheduled match of the next 7 days; the record is frozen at kickoff (later builds cannot change it) and
+//    settled at 90' when the result arrives. A genuine prospective track record.
+//  - 'reconstruido': the walk-forward backtest of the current season (predictions recomputed with data prior to each
+//    match). Useful while the live ledger is young, but it is a reconstruction.
+
+/** Scores of a set of settled predictions (lower is better for rps/brier/logLoss). */
+export interface LearningScores {
+  /** settled matches (1X2) */
+  n: number;
+  /** argmax hit rate of the 1X2 */
+  accuracy: number;
+  rps: number;
+  /** multi-class Brier (sum over the 3 outcomes) */
+  brier: number;
+  logLoss: number;
+  /**
+   * de-vigged bookmaker 1X2 on the subset of matches with odds: `n` matches, the market's scores and the model's
+   * scores on THE SAME matches (paired comparison)
+   */
+  market?: { n: number; rps: number; accuracy: number; modelRps: number; modelAccuracy: number };
+  /** over/under 2.5 goals */
+  ou25?: { n: number; brier: number; accuracy: number };
+  /** both teams to score */
+  btts?: { n: number; brier: number; accuracy: number };
+  /** total corners / cards: mean Brier over the bench lines (corners 8.5/9.5/10.5, cards 3.5/4.5) */
+  corners?: { n: number; brier: number };
+  cards?: { n: number; brier: number };
+}
+
+export interface LearningWeek extends LearningScores {
+  /** ISO week, e.g. "2026-W49" (kickoff, UTC) */
+  week: string;
+  /** Monday and Sunday of the week (YYYY-MM-DD) */
+  from: string;
+  to: string;
+}
+
+export interface LearningVersionRow extends LearningScores {
+  /** "<code>+<params>": code = short commit (or "local"), params = hash of the tuned overrides ("base" = code defaults) */
+  version: string;
+  code: string;
+  params: string;
+  /** first and last kickoff (YYYY-MM-DD) of its settled records */
+  from: string;
+  to: string;
+}
+
+export interface LearningTrendWindow {
+  from: string;
+  to: string;
+  n: number;
+  value: number;
+}
+
+/** Last 4 weeks vs the previous 4 weeks (day-bootstrap 95 % CI of the difference recent − previous). */
+export interface LearningTrend {
+  /** 'rps' (model RPS) or 'rpsVsMarket' (model RPS − market RPS on the same matches; controls match difficulty) */
+  metric: 'rps' | 'rpsVsMarket';
+  label: string;
+  recent: LearningTrendWindow;
+  previous: LearningTrendWindow;
+  /** omitted when there are not enough matches */
+  diff?: number;
+  ciLow?: number;
+  ciHigh?: number;
+  verdict: 'mejora' | 'empeora' | 'sin cambio claro' | 'sin datos';
+  /** Spanish sentence */
+  text: string;
+}
+
+export interface LearningLive {
+  kind: 'en-vivo';
+  /** "En vivo (registrado antes del partido)" */
+  label: string;
+  /** first record ever (ISO) */
+  since?: string;
+  /** records in the ledger (retention window), settled and still pending */
+  records: number;
+  settled: number;
+  pending: number;
+  /** most recent FIRST (max 26) */
+  weeks: LearningWeek[];
+  /** most recent FIRST (max 12) */
+  byVersion: LearningVersionRow[];
+  /** all settled records of the ledger */
+  totals?: LearningScores;
+  /** kickoff in the last 7 days */
+  last7?: LearningScores;
+  calibration: { x12: CalibrationBin[]; ou25: CalibrationBin[] };
+  trend: LearningTrend[];
+}
+
+export interface LearningBacktest {
+  kind: 'reconstruido';
+  /** "Reconstruido (backtest)" */
+  label: string;
+  /** most recent FIRST (max 26) */
+  weeks: LearningWeek[];
+  totals?: LearningScores;
+}
+
+export interface LearningParam {
+  id: string;
+  label: string;
+  description: string;
+  /** active value (champion) and code default */
+  value: number;
+  default: number;
+  /** display texts of value and default */
+  valueText: string;
+  defaultText: string;
+  /** value differs from the code default */
+  tuned: boolean;
+  /** weekly rotation slot (0..3) */
+  slot: number;
+}
+
+export interface LearningChallenger {
+  paramId: string;
+  label: string;
+  from: number;
+  to: number;
+  fromText: string;
+  toText: string;
+  /** target metrics (and segment) in Spanish */
+  target: string;
+  /** Δ = challenger − champion loss (negative = better); delta/CI omitted when not computable */
+  select: { n: number; delta?: number; ciLow?: number; ciHigh?: number };
+  fresh: { n: number; delta?: number; ciLow?: number; ciHigh?: number };
+  /** main metrics significantly worse */
+  worse: string[];
+  decision: 'adoptado' | 'rechazado' | 'sin datos';
+  reason: string;
+}
+
+export interface LearningRound {
+  id: string;
+  at: string;
+  slot: number;
+  windows: { select: { from: string; to: string; n: number }; fresh: { from: string; to: string; n: number } };
+  tested: LearningChallenger[];
+  /** "paramId: de → a" */
+  adopted: string[];
+  seconds: number;
+}
+
+export interface LearningTuning {
+  /** every tunable parameter with its active value (the one used by this build) */
+  params: LearningParam[];
+  /** most recent FIRST (max 12) */
+  rounds: LearningRound[];
+  /** adoptions since the beginning (params.json history), most recent FIRST (max 50) */
+  history: { at: string; paramId: string; label: string; from: number; to: number; roundId: string }[];
+  /** ISO instant from which the next round is due (omitted before the first round: due on the next run) */
+  nextDue?: string;
+  /** parameters reviewed in the next round */
+  nextParams: string[];
+  /** the pre-registered rule, in Spanish */
+  rule: string[];
+}
+
+export interface LearningUpdates {
+  /** this build */
+  generatedAt: string;
+  /** last successful ESPN download (meta.dataUpdatedAt) */
+  dataUpdatedAt?: string;
+  /** recent successful builds that wrote the ledger, most recent FIRST (max 48) */
+  recentBuilds: string[];
+  /** median hours between consecutive builds in the last 7 days (omitted with < 2 builds) */
+  medianGapHours?: number;
+  /** largest gap (hours) between consecutive builds in the last 7 days */
+  maxGapHours?: number;
+}
+
+export interface LearningLink {
+  label: string;
+  /** app route, e.g. "/hoy" */
+  route: string;
+  description: string;
+}
+
+export interface LearningFile {
+  generatedAt: string;
+  live: LearningLive;
+  backtest: LearningBacktest;
+  tuning: LearningTuning;
+  updates: LearningUpdates;
+  /** histories of the betting sections */
+  links: LearningLink[];
+  /** Spanish notes (honest caveats) */
+  notes: string[];
+}
+
+/** Home teaser of learning.json. */
+export interface HomeLearning {
+  /** live ledger, kickoff in the last 7 days (omitted with no settled record) */
+  live7?: { n: number; accuracy: number; rps: number; marketN?: number; marketAccuracy?: number; modelAccuracyOnMarket?: number };
+  /** settled records in the whole ledger */
+  settled: number;
+  /** last tuning round */
+  lastRound?: { id: string; at: string; adopted: number; tested: number; text: string };
 }

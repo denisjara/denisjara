@@ -18,6 +18,9 @@ futstat/
   pipeline/analytics/        Modelos de alto nivel (ratings, predicción, mercados, proyecciones, jugadores, simulación, backtest)
   pipeline/build.ts          CLI: data-store → public/data/*.json
   pipeline/experiments/      Banco de pruebas de modelos: variantes con ganchos (types.ts), motor (bench.ts); ver su README
+  pipeline/learning/         Aprendizaje: registro en vivo de predicciones (ledger.ts → data-store/ledger/<AAAA-MM>.json,
+                             congeladas al inicio y liquidadas a 90'), métricas (track.ts), learning.json (publish.ts) y
+                             autoajuste semanal campeón/aspirante (params.ts, autotune.ts → data-store/learning/)
   scripts/mock-data.ts       Genera JSON falsos (pero realistas) en public/mock-data/ para desarrollar la UI
   scripts/validate-data.ts   Puerta de calidad de los JSON publicados (contrato + cordura + frescura)
   scripts/check-store.ts     Puerta de calidad del data-store en CI (integridad + sin recortes)

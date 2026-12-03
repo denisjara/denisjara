@@ -8,7 +8,7 @@
  *  2. buildCombo6File(ctx, state, daily): hoy y los días siguientes con partidos (máx. 4, zona HOME_TIMEZONE). Por día,
  *     las patas de los partidos PROGRAMADOS que aún no han empezado (la predicción publicada en su ficha y las reglas de
  *     producción validadas del apartado diario) → combinada del día y una por competición continental con >= 5
- *     partidos con patas. Hoy solo cuentan los partidos que aún no han empezado: en cada actualización (cada 3 horas)
+ *     partidos con patas. Hoy solo cuentan los partidos que aún no han empezado: en cada actualización (aprox. cada hora)
  *     la combinada de hoy se recalcula con los que quedan. Sin combinada posible, el día se publica con el motivo.
  *  3. homeCombo6(file, now): la combinada del primer día cuyo primer partido aún no ha empezado.
  *

@@ -347,6 +347,33 @@ partido» de cada ficha (`usedInModel: false`).
 - Versión de la caché: 4 (ventana `prev`, faltas/tiros, líneas por equipo y props).
 - Los datos no se descargan durante los experimentos: todos los agentes usan el mismo `data-store`.
 
+## Autoajuste semanal de parámetros (`pipeline/learning`, desde el 3-dic-2026)
+
+Además de las variantes a mano, `npm run learn:tune` (`scripts/autotune.ts`) revisa cada semana unos pocos parámetros
+del núcleo con una regla **pre-registrada** (cabecera de `pipeline/learning/autotune.ts`): campeón = producción con las
+sobrescrituras de `data-store/learning/params.json`; aspirantes = los dos vecinos en la rejilla de cada parámetro de la
+rotación de la semana (registro en `pipeline/learning/params.ts`: K y ventaja local del Elo, ξ del Dixon-Coles,
+contracción y vida media de las estadísticas, k del árbitro, contracción del total sin línea, factores del rival y vida
+media de las props); Δ de las métricas objetivo con IC bootstrap por días en la selección (63 → 7 días antes) y en una
+ventana fresca que ninguna ronda anterior ha visto. Solo se adopta con IC < 0 en la selección, Δ ≤ 0 en la fresca y
+nada significativamente peor; todo queda en `data-store/learning/tuning-log.json`. El núcleo lee esos parámetros con
+`modelParam(id, valorDelCódigo)` (`pipeline/learning/overrides.ts`): sin `params.json` la salida es idéntica byte a
+byte. El build y `eval-model` cargan `params.json` al arrancar (la caché de la línea base incluye las sobrescrituras), así
+que en el banco `production` es siempre el campeón vigente.
+
+**Es un protocolo distinto del de este banco, no una excepción a él.** El protocolo anti-autoengaño de arriba es de
+**una sola vez**: ajuste en `tuning` (T1 + T2), confirmación en `prev` y una única mirada al holdout fijo
+(2026-09-16 en adelante) con `--final`. El autoajuste es un protocolo **hacia delante**: no usa las ventanas `tuning`,
+`prev` ni el holdout, no llama a `eval-model` con `--final` ni escribe en `.cache/holdout-looks.log`; sus ventanas
+se mueven con la fecha de cada ronda y su confirmación es una ventana fresca disjunta de todas las rondas anteriores.
+Por eso sus decisiones no «gastan» el holdout ni cuentan como miradas a él, y al revés: una variante a mano sigue
+necesitando su propio protocolo (abajo) aunque toque un parámetro del registro. Tampoco usa los ganchos de
+`ModelVariant`: el aspirante es el código de producción con un valor cambiado (`withOverrides`), porque los ganchos no
+llegan a todo (p. ej. `stats.priorN` también entra en los factores del rival de las props); `benchHook` en el registro
+solo documenta el gancho más cercano. Como cada aspirante ejecuta el núcleo sin cambios, no hace falta la comprobación
+de fuga. La evidencia en vivo (registro congelado en el saque inicial, `data-store/ledger/`) es la tercera pieza: no
+decide nada, solo muestra en `/aprendizaje` si el rendimiento real mejora semana a semana.
+
 ## Llevar una variante a producción
 
 Solo el agente de combinación: `npx tsx pipeline/build.ts --variant=<nombre> --out=<directorio>` publica con la

@@ -34,6 +34,15 @@ import type {
   DailyPick,
   FormMatch,
   HomeFile,
+  HomeLearning,
+  LearningChallenger,
+  LearningFile,
+  LearningParam,
+  LearningRound,
+  LearningScores,
+  LearningTrend,
+  LearningVersionRow,
+  LearningWeek,
   LongshotBet,
   LongshotDay,
   LongshotFile,
@@ -518,6 +527,7 @@ function normHome(v: Obj): HomeFile {
     daily: normHomeDaily(v.daily),
     longshot: normHomeLongshot(v.longshot),
     combo6: normHomeCombo6(v.combo6),
+    learning: normHomeLearning(v.learning),
   } as unknown as HomeFile;
 }
 
@@ -1722,6 +1732,321 @@ function normHomeCombo6(x: unknown): HomeFile['combo6'] {
   return { date, combo };
 }
 
+
+// ---------------------------------------------------------------------------
+// Aprendizaje (learning.json y HomeFile.learning)
+// ---------------------------------------------------------------------------
+
+const posInt = (x: unknown): number | undefined => {
+  const v = fin(x);
+  return v !== undefined && v >= 0 ? Math.round(v) : undefined;
+};
+const nonNegNum = (x: unknown): number | undefined => {
+  const v = fin(x);
+  return v !== undefined && v >= 0 ? v : undefined;
+};
+
+function normSubScore<K extends string>(x: unknown, keys: readonly K[], n: number): ({ n: number } & Record<K, number>) | undefined {
+  if (!isObj(x)) return undefined;
+  const sn = posInt(x.n);
+  if (!sn || sn > n) return undefined;
+  const out = { n: sn } as { n: number } & Record<K, number>;
+  for (const k of keys) {
+    const v = nonNegNum(x[k]);
+    if (v === undefined) return undefined;
+    (out as Record<string, number>)[k] = v;
+  }
+  return out;
+}
+
+/** Puntuaciones: sin n, acierto o RPS válidos no se muestra la fila. */
+export function normLearningScores(x: unknown): LearningScores | undefined {
+  if (!isObj(x)) return undefined;
+  const n = posInt(x.n);
+  const accuracy = prob01(x.accuracy);
+  const rps = prob01(x.rps);
+  if (!n || accuracy === undefined || rps === undefined) return undefined;
+  // Brier / log-loss ausentes quedan undefined (los formateadores muestran «—»)
+  const out: LearningScores = { n, accuracy, rps, brier: nonNegNum(x.brier) as number, logLoss: nonNegNum(x.logLoss) as number };
+  const market = normSubScore(x.market, ['rps', 'accuracy', 'modelRps', 'modelAccuracy'] as const, n);
+  if (market && market.accuracy <= 1 && market.modelAccuracy <= 1) out.market = market;
+  const ou = normSubScore(x.ou25, ['brier', 'accuracy'] as const, n);
+  if (ou && ou.accuracy <= 1) out.ou25 = ou;
+  const bt = normSubScore(x.btts, ['brier', 'accuracy'] as const, n);
+  if (bt && bt.accuracy <= 1) out.btts = bt;
+  const co = normSubScore(x.corners, ['brier'] as const, n);
+  if (co) out.corners = co;
+  const ca = normSubScore(x.cards, ['brier'] as const, n);
+  if (ca) out.cards = ca;
+  return out;
+}
+
+function normLearningWeek(w: Obj): LearningWeek | undefined {
+  const s = normLearningScores(w);
+  const week = typeof w.week === 'string' && /^\d{4}-W\d{2}$/.test(w.week) ? w.week : undefined;
+  const from = dayKeyStr(w.from);
+  const to = dayKeyStr(w.to);
+  return s && week && from && to ? { ...s, week, from, to } : undefined;
+}
+
+function normLearningWeeks(x: unknown): LearningWeek[] {
+  const seen = new Set<string>();
+  return list(x, normLearningWeek, 60)
+    .filter((w) => (seen.has(w.from) ? false : (seen.add(w.from), true)))
+    .sort((a, b) => b.from.localeCompare(a.from))
+    .slice(0, 26);
+}
+
+function normLearningVersion(v: Obj): LearningVersionRow | undefined {
+  const s = normLearningScores(v);
+  const version = short(v.version, 81);
+  const from = dayKeyStr(v.from);
+  const to = dayKeyStr(v.to);
+  if (!s || !version || !from || !to) return undefined;
+  return { ...s, version, code: short(v.code, 40) || version.split('+')[0], params: short(v.params, 40) || version.split('+')[1] || 'base', from, to };
+}
+
+const TREND_VERDICTS = new Set(['mejora', 'empeora', 'sin cambio claro', 'sin datos']);
+
+function normTrendWindow(x: unknown): LearningTrend['recent'] {
+  const o = isObj(x) ? x : {};
+  return { from: dayKeyStr(o.from) ?? '', to: dayKeyStr(o.to) ?? '', n: posInt(o.n) ?? 0, value: fin(o.value) ?? 0 };
+}
+
+/** Tendencia: un veredicto incoherente con su intervalo se degrada a «sin datos» (nunca se afirma una mejora dudosa). */
+function normLearningTrend(t: Obj): LearningTrend | undefined {
+  const metric = t.metric === 'rps' || t.metric === 'rpsVsMarket' ? t.metric : undefined;
+  if (!metric) return undefined;
+  const out: LearningTrend = {
+    metric,
+    label: sentence(t.label, 120) || (metric === 'rps' ? 'RPS del 1X2' : 'RPS del modelo − RPS del mercado'),
+    recent: normTrendWindow(t.recent),
+    previous: normTrendWindow(t.previous),
+    verdict: TREND_VERDICTS.has(str(t.verdict)) ? (t.verdict as LearningTrend['verdict']) : 'sin datos',
+    text: sentence(t.text, 400),
+  };
+  const diff = fin(t.diff);
+  const lo = fin(t.ciLow);
+  const hi = fin(t.ciHigh);
+  const coherent =
+    diff !== undefined &&
+    lo !== undefined &&
+    hi !== undefined &&
+    lo <= hi &&
+    (out.verdict === 'mejora' ? hi < 0 : out.verdict === 'empeora' ? lo > 0 : out.verdict === 'sin cambio claro' ? lo <= 0 && hi >= 0 : false);
+  if (coherent) {
+    out.diff = diff;
+    out.ciLow = lo;
+    out.ciHigh = hi;
+  } else if (out.verdict !== 'sin datos') {
+    out.verdict = 'sin datos';
+    out.text = 'Sin datos suficientes para comparar periodos.';
+  }
+  if (!out.text) out.text = out.verdict === 'sin datos' ? 'Sin datos suficientes para comparar periodos.' : out.verdict;
+  return out;
+}
+
+function normCalibrationBins(x: unknown): LearningFile['live']['calibration']['x12'] {
+  return list(
+    x,
+    (b) => {
+      const from = prob01(b.from);
+      const to = prob01(b.to);
+      const predicted = prob01(b.predicted);
+      const observed = prob01(b.observed);
+      const n = posInt(b.n);
+      return from !== undefined && to !== undefined && from < to && predicted !== undefined && observed !== undefined && n ? { from, to, predicted, observed, n } : undefined;
+    },
+    20,
+  );
+}
+
+function normLearningWindow(x: unknown): LearningChallenger['select'] {
+  const o = isObj(x) ? x : {};
+  const out: LearningChallenger['select'] = { n: posInt(o.n) ?? 0 };
+  const d = fin(o.delta);
+  if (d !== undefined) out.delta = d;
+  const lo = fin(o.ciLow);
+  const hi = fin(o.ciHigh);
+  if (lo !== undefined && hi !== undefined && lo <= hi) {
+    out.ciLow = lo;
+    out.ciHigh = hi;
+  }
+  return out;
+}
+
+const LEARNING_DECISIONS = new Set(['adoptado', 'rechazado', 'sin datos']);
+
+function normLearningChallenger(t: Obj): LearningChallenger | undefined {
+  const paramId = short(t.paramId, 60);
+  const from = fin(t.from);
+  const to = fin(t.to);
+  if (!paramId || from === undefined || to === undefined) return undefined;
+  const select = normLearningWindow(t.select);
+  const fresh = normLearningWindow(t.fresh);
+  let decision = LEARNING_DECISIONS.has(str(t.decision)) ? (t.decision as LearningChallenger['decision']) : 'sin datos';
+  // una adopción sin la evidencia que exige la regla no se presenta como adopción
+  // (IC alto ≤ 0: se publica con 5 decimales y un −0,000004 se lee 0)
+  if (decision === 'adoptado' && !(select.ciHigh !== undefined && select.ciHigh <= 0 && fresh.delta !== undefined && fresh.delta <= 0)) decision = 'sin datos';
+  return {
+    paramId,
+    label: short(t.label, 120) || paramId,
+    from,
+    to,
+    fromText: short(t.fromText, 40) || String(from),
+    toText: short(t.toText, 40) || String(to),
+    target: sentence(t.target, 300),
+    select,
+    fresh,
+    worse: strList(t.worse, 30).map((w) => sentence(w, 160)),
+    decision,
+    reason: sentence(t.reason, 500),
+  };
+}
+
+function normLearningRound(r: Obj): LearningRound | undefined {
+  const id = short(r.id, 60);
+  const at = validDate(r.at);
+  if (!id || !at) return undefined;
+  const w = isObj(r.windows) ? r.windows : {};
+  const win = (x: unknown) => {
+    const o = isObj(x) ? x : {};
+    return { from: validDate(o.from) ?? '', to: validDate(o.to) ?? '', n: posInt(o.n) ?? 0 };
+  };
+  const tested = list(r.tested, normLearningChallenger, 40);
+  return {
+    id,
+    at,
+    slot: posInt(r.slot) ?? 0,
+    windows: { select: win(w.select), fresh: win(w.fresh) },
+    tested,
+    adopted: tested.filter((t) => t.decision === 'adoptado').map((t) => `${t.paramId}: ${t.fromText} → ${t.toText}`),
+    seconds: nonNegNum(r.seconds) ?? 0,
+  };
+}
+
+function normLearningParam(p: Obj): LearningParam | undefined {
+  const id = short(p.id, 60);
+  const value = fin(p.value);
+  const def = fin(p.default);
+  if (!id || value === undefined || def === undefined) return undefined;
+  return {
+    id,
+    label: short(p.label, 120) || id,
+    description: sentence(p.description, 400),
+    value,
+    default: def,
+    valueText: short(p.valueText, 40) || String(value),
+    defaultText: short(p.defaultText, 40) || String(def),
+    tuned: value !== def,
+    slot: posInt(p.slot) ?? 0,
+  };
+}
+
+function normLearning(v: Obj): LearningFile {
+  const live = isObj(v.live) ? v.live : {};
+  const bt = isObj(v.backtest) ? v.backtest : {};
+  const tn = isObj(v.tuning) ? v.tuning : {};
+  const up = isObj(v.updates) ? v.updates : {};
+  const cal = isObj(live.calibration) ? live.calibration : {};
+  const settled = posInt(live.settled) ?? 0;
+  const pending = posInt(live.pending) ?? 0;
+  const seenRound = new Set<string>();
+  const out: LearningFile = {
+    ...(v as object),
+    generatedAt: str(v.generatedAt),
+    live: {
+      kind: 'en-vivo',
+      label: short(live.label, 80) || 'En vivo (registrado antes del partido)',
+      since: validDate(live.since),
+      records: Math.max(posInt(live.records) ?? 0, settled + pending),
+      settled,
+      pending,
+      weeks: normLearningWeeks(live.weeks),
+      byVersion: list(live.byVersion, normLearningVersion, 12),
+      totals: normLearningScores(live.totals),
+      last7: normLearningScores(live.last7),
+      calibration: { x12: normCalibrationBins(cal.x12), ou25: normCalibrationBins(cal.ou25) },
+      trend: list(live.trend, normLearningTrend, 4),
+    },
+    backtest: {
+      kind: 'reconstruido',
+      label: short(bt.label, 80) || 'Reconstruido (backtest)',
+      weeks: normLearningWeeks(bt.weeks),
+      totals: normLearningScores(bt.totals),
+    },
+    tuning: {
+      params: list(tn.params, normLearningParam, 100),
+      rounds: list(tn.rounds, normLearningRound, 24)
+        .filter((r) => (seenRound.has(r.id) ? false : (seenRound.add(r.id), true)))
+        .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+        .slice(0, 12),
+      history: list(
+        tn.history,
+        (h) => {
+          const at = validDate(h.at);
+          const from = fin(h.from);
+          const to = fin(h.to);
+          const paramId = short(h.paramId, 60);
+          return at && from !== undefined && to !== undefined && paramId ? { at, paramId, label: short(h.label, 120) || paramId, from, to, roundId: short(h.roundId, 60) } : undefined;
+        },
+        50,
+      ),
+      nextDue: validDate(tn.nextDue),
+      nextParams: strList(tn.nextParams, 20),
+      rule: strList(tn.rule, 20).map((x) => sentence(x, 500)),
+    },
+    updates: {
+      generatedAt: validDate(up.generatedAt) ?? str(v.generatedAt),
+      dataUpdatedAt: validDate(up.dataUpdatedAt),
+      recentBuilds: strList(up.recentBuilds, 48)
+        .filter((b) => validDate(b))
+        .sort((a, b) => Date.parse(b) - Date.parse(a)),
+      medianGapHours: nonNegNum(up.medianGapHours),
+      maxGapHours: nonNegNum(up.maxGapHours),
+    },
+    links: list(
+      v.links,
+      (l) => {
+        const route = str(l.route);
+        return /^\/[a-z0-9/-]*$/.test(route) ? { label: short(l.label, 60) || route, route, description: sentence(l.description, 300) } : undefined;
+      },
+      20,
+    ),
+    notes: strList(v.notes, 20).map((n) => sentence(n, 800)),
+  };
+  return out;
+}
+
+/** Bloque «Aprendizaje» de la portada. */
+function normHomeLearning(x: unknown): HomeLearning | undefined {
+  if (!isObj(x)) return undefined;
+  const settled = posInt(x.settled);
+  if (settled === undefined) return undefined;
+  const out: HomeLearning = { settled };
+  if (isObj(x.live7)) {
+    const n = posInt(x.live7.n);
+    const accuracy = prob01(x.live7.accuracy);
+    const rps = prob01(x.live7.rps);
+    if (n && n <= Math.max(settled, n) && accuracy !== undefined && rps !== undefined) {
+      out.live7 = { n, accuracy, rps };
+      const mn = posInt(x.live7.marketN);
+      const ma = prob01(x.live7.marketAccuracy);
+      const mm = prob01(x.live7.modelAccuracyOnMarket);
+      if (mn && mn <= n && ma !== undefined && mm !== undefined) Object.assign(out.live7, { marketN: mn, marketAccuracy: ma, modelAccuracyOnMarket: mm });
+    }
+  }
+  if (isObj(x.lastRound)) {
+    const id = short(x.lastRound.id, 60);
+    const at = validDate(x.lastRound.at);
+    if (id && at) {
+      const tested = posInt(x.lastRound.tested) ?? 0;
+      out.lastRound = { id, at, adopted: Math.min(posInt(x.lastRound.adopted) ?? 0, tested), tested, text: sentence(x.lastRound.text, 300) || id };
+    }
+  }
+  return out;
+}
+
 /**
  * Normaliza el JSON de `path` (ruta relativa al directorio de datos, ya validada).
  * Lanza Error si el archivo no tiene la forma mínima (objeto con `generatedAt`).
@@ -1738,6 +2063,7 @@ export function normalizeDataFile(path: string, value: unknown): unknown {
   if (path === 'daily.json') return normDaily(value);
   if (path === 'longshots.json') return normLongshots(value);
   if (path === 'combo6.json') return normCombo6(value);
+  if (path === 'learning.json') return normLearning(value);
   let m = /^competitions\/([a-z0-9-]{1,40})\.json$/.exec(path);
   if (m) return normCompetition(value, m[1]);
   m = /^matches\/[0-9]+\.json$/.exec(path);

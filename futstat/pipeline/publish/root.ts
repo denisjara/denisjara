@@ -129,6 +129,7 @@ export function buildHomeFile(
   daily?: HomeFile['daily'],
   longshot?: HomeFile['longshot'],
   combo6?: HomeFile['combo6'],
+  learning?: HomeFile['learning'],
 ): HomeFile {
   const now = ctx.now;
   const ms = publishedMatches(ctx);
@@ -196,6 +197,7 @@ export function buildHomeFile(
   if (daily) file.daily = daily;
   if (longshot) file.longshot = longshot;
   if (combo6) file.combo6 = combo6;
+  if (learning) file.learning = learning;
   return file;
 }
 

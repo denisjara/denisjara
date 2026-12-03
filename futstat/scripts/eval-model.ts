@@ -62,6 +62,7 @@ import {
   type WindowName,
 } from '../pipeline/experiments/bench';
 import { loadVariant } from '../pipeline/experiments/load';
+import { applyParamsFile } from '../pipeline/learning/params';
 import type { ModelVariant } from '../pipeline/experiments/types';
 
 export const HOLDOUT_LOG = path.join(ROOT_DIR, '.cache', 'holdout-looks.log');
@@ -270,6 +271,9 @@ export async function main(args: string[]): Promise<number> {
   for (const n of names) variants.push(await loadVariant(n));
 
   const t0 = performance.now();
+  // producción = código + parámetros ajustados (data-store/learning/params.json), también en el banco
+  const tuned = applyParamsFile();
+  if (Object.keys(tuned).length) console.log(`Parámetros ajustados activos: ${Object.entries(tuned).map(([k, v]) => `${k}=${v}`).join(', ')}`);
   const stores = loadAllStores();
   if (!stores.length) {
     console.error('No hay datos en data-store/: ejecuta antes `npm run data:fetch`.');

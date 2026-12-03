@@ -161,7 +161,7 @@ export default function Combo6Page() {
       <Section id="otras" eyebrow="Más apuestas" title="Otras secciones" icon={<ListChecks />}>
         <OtherSections />
       </Section>
-      <p className="text-[12px] text-ink-3">Datos generados el {longDate(data.generatedAt)}. Se actualizan cada 3 horas. Horas en tu zona horaria.</p>
+      <p className="text-[12px] text-ink-3">Datos generados el {longDate(data.generatedAt)}. Se actualizan aproximadamente cada hora. Horas en tu zona horaria.</p>
       <Disclaimer />
     </>
   );
@@ -173,7 +173,7 @@ export default function Combo6Page() {
         <EmptyState
           icon={<Ticket />}
           title="Sin combinada publicada"
-          description="No hay partidos con selecciones validadas en los próximos días. Vuelve más tarde: los datos se actualizan cada 3 horas."
+          description="No hay partidos con selecciones validadas en los próximos días. Vuelve más tarde: los datos se actualizan aproximadamente cada hora."
           action={
             <Link to="/hoy" className="btn">
               Ver los pronósticos del día

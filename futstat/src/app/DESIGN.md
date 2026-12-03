@@ -116,7 +116,7 @@ cabeceras de micro-métricas.
 - Shell: barra lateral fija ≥1024px (`lg`), contenido `max-w-page` (1360px) con `px-4 sm:px-6`.
   En móvil, cabecera de 56px + barra inferior (el `main` ya reserva su alto).
   Menú en `layout/nav.ts`: `MAIN_NAV` (barra lateral y cajón) y `BOTTOM_NAV` (6 huecos de la barra inferior: Inicio, Hoy,
-  6+, Comb. 6, Partidos, Confianza; las entradas con `drawerOnly` —Jugadores, Valor, Modelo— solo salen en el cajón).
+  6+, Comb. 6, Partidos, Confianza; las entradas con `drawerOnly` —Jugadores, Valor, Modelo, Aprendizaje— solo salen en el cajón).
 - Página: `<div className="space-y-6">` (o `space-y-10` en páginas largas con Sections).
 - Rejillas: tarjetas de partido `grid gap-4 md:grid-cols-2 2xl:grid-cols-3`; dos columnas de
   contenido `grid gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]`; KPIs `grid grid-cols-2 lg:grid-cols-4 gap-3`.
@@ -234,6 +234,21 @@ cabeceras de micro-métricas.
 - Copiar: `lib/clipboard.ts` `copyText()` (Clipboard API → `execCommand('copy')` → `false`); si falla, la UI muestra el texto seleccionado
   para copiarlo a mano. Funciona sin red (standalone `file://`). Texto: `combo6CopyText(combo, { timeOf, title })`.
 - `?dia=YYYY-MM-DD` elige el día (hoy + 3); en el móvil está en la barra inferior («Comb. 6»).
+
+### Aprendizaje (`pages/LearningPage.tsx` + `pages/learning/parts.tsx`; utilidades puras en `lib/learning.ts`)
+- Datos: `useLearning()` → `learning.json` (`LearningFile`) y `home.learning` (avance «¿Mejora el modelo?» al final de Inicio).
+  Enlaces desde el menú (cajón, tras Modelo) y desde la cabecera y los parámetros de `/modelo`.
+- **Dos series que nunca se mezclan**: «En vivo» (`SeriesTag kind="en-vivo"`, candado, borde `accent-text`) y «Reconstruido»
+  (`SeriesTag kind="reconstruido"`, bloque con borde discontinuo). Cualquier cifra del registro en vivo va con su n.
+- Cabecera de estado (`StatusHero`): UNA frase honesta (`learningHeadline`: últimas 4 semanas, acierto, modelo vs mercado en los
+  MISMOS partidos con cuota, Brier y tendencia; sin liquidados lo dice) + marcador Modelo/Mercado + `VerdictChip` por tendencia.
+  Nunca se afirma «mejora» sin el veredicto del fichero (que la app ya degrada a «sin datos» si su intervalo no lo respalda).
+- Ajustes automáticos: línea de tiempo de rondas (más reciente arriba), pruebas agrupadas por parámetro con `DecisionBadge`
+  (Adoptado ✓ `pos` · Rechazado ✗ neutro · Sin datos ◌ discontinuo) y la evidencia en español llano de `challengerEvidence`
+  (Δ en milésimas de error, semanas y partidos, intervalo del 95 %, confirmación en la última semana o el motivo del rechazo en el
+  orden de la regla). Parámetros activos vs de fábrica, próxima revisión y la regla pre-registrada (`<details>`).
+- Ritmo de actualización (`CadenceStrip`): una marca por publicación, huecos de más de 3 h sombreados en `warn`, mediana y hueco máximo.
+- Saltos de página con botones (`scrollIntoView`), no con `#ancla` (HashRouter).
 
 ### Factores del partido (`pages/match/FactorsPanel.tsx`, utilidades puras en `lib/factors.ts`)
 - Datos: `MatchFile.factors` normalizado por `normMatchFactors` (un apartado roto se omite). Panel `#factores` en la pestaña
