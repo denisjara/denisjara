@@ -63,6 +63,19 @@ const d = (x: number, k = 2) => x.toFixed(k).replace('.', ',');
 const pc = (x: number, k = 0) => `${(x * 100).toFixed(k).replace('.', ',')} %`;
 /** Porcentaje con el mismo redondeo que la interfaz (Intl es-ES): «Cuota alta 6+» repite cifras que la página muestra. */
 const pcI = (x: number, k = 0) => `${new Intl.NumberFormat('es-ES', { minimumFractionDigits: k, maximumFractionDigits: k, useGrouping: false }).format(x * 100)} %`;
+/**
+ * Parámetro tal cual (sin redondear ni agrupar miles) con coma decimal: «0,0019», «0,25», «20». La página /modelo
+ * muestra estas secciones sin localizar, así que TODO número que llegue al texto pasa por aquí o por d/pc/pcI/n0.
+ */
+export const esNum = (x: number) => String(x).replace('.', ',');
+/**
+ * Coma decimal en etiquetas que llegan del pipeline con punto («Más de 6.5 tiros a puerta» → «Más de 6,5 tiros a
+ * puerta», «Osasuna -0.5» → «Osasuna -0,5»). Solo cambia cifras con UN punto y no pegadas a letras, así que no toca
+ * versiones («1.2.3»), identificadores («ou-2.5», «v1.2»), fechas, rangos («1-0», «70–80 %») ni miles ya en español
+ * («1.148», «17.294»: de 1 a 3 cifras sin 0 inicial, un punto y exactamente 3 cifras).
+ */
+export const esDecimals = (s: string) =>
+  s.replace(/(?<![\p{L}\d_.]|[\p{L}-]-)(\d+)\.(\d+)(?!\.?\d)/gu, (m, a: string, b: string) => (/^[1-9]\d{0,2}$/.test(a) && b.length === 3 ? m : `${a},${b}`));
 
 export interface MethodologyInput {
   ctx: BuildContext;
@@ -115,7 +128,7 @@ export function confidenceSection(cf: ConfidenceFile | undefined, bt: BacktestSu
     const cal = t.calibration;
     const b = t.baseline;
     body.push(
-      `Línea base y lift: ${b ? `una estrategia fija SIN modelo (${b.label}) acierta ${rateWithCi(b)} en los mismos partidos del holdout, frente a ${rateWithCi(h)} de los pronósticos` : `los pronósticos aciertan ${rateWithCi(h)}`}.` +
+      `Línea base y lift: ${b ? `una estrategia fija SIN modelo (${esDecimals(b.label)}) acierta ${rateWithCi(b)} en los mismos partidos del holdout, frente a ${rateWithCi(h)} de los pronósticos` : `los pronósticos aciertan ${rateWithCi(h)}`}.` +
         (t.expectedBaseRate !== undefined && t.lift !== undefined
           ? ` Si cada pronóstico acertara como la tasa base de su familia (su selección natural, sin umbral, en todos los partidos del holdout con dato), acertarían ${pc(t.expectedBaseRate, 1)}: el modelo añade ${pp(t.lift)}.`
           : '') +
@@ -127,8 +140,8 @@ export function confidenceSection(cf: ConfidenceFile | undefined, bt: BacktestSu
         `Por familia (holdout; acierto frente a tasa base y lift): ${fams
           .map((f) =>
             f.n >= 50
-              ? `${f.label.replace(/(\d)\.(\d)/g, '$1,$2')} ${pc(f.hitRate ?? 0, 1)} (n = ${n0(f.n)}; Wilson ${pc(f.wilsonLow ?? 0, 1)}–${pc(f.wilsonHigh ?? 1, 1)}) frente a ${pc(f.baseRate ?? 0, 1)}, ${pp(f.lift ?? 0)}`
-              : `${f.label.replace(/(\d)\.(\d)/g, '$1,$2')}: muestra pequeña (n = ${n0(f.n)}), sin acierto propio`,
+              ? `${esDecimals(f.label)} ${pc(f.hitRate ?? 0, 1)} (n = ${n0(f.n)}; Wilson ${pc(f.wilsonLow ?? 0, 1)}–${pc(f.wilsonHigh ?? 1, 1)}) frente a ${pc(f.baseRate ?? 0, 1)}, ${pp(f.lift ?? 0)}`
+              : `${esDecimals(f.label)}: muestra pequeña (n = ${n0(f.n)}), sin acierto propio`,
           )
           .join('; ')}. Un lift negativo significa que publicar esa familia en todos los partidos habría acertado más que filtrarla con el modelo.`,
       );
@@ -138,7 +151,7 @@ export function confidenceSection(cf: ConfidenceFile | undefined, bt: BacktestSu
       'Resolución: como las casas, a 90 minutos. En partidos con prórroga o penaltis, goles y resultado se reconstruyen con los eventos de gol hasta el minuto 90 (si los eventos no cuadran con el marcador, el partido se excluye) y córners y tarjetas se excluyen (la fuente los da con la prórroga incluida). Un total de 0 tarjetas cuenta como dato ausente: sin eventos de tarjeta no se distingue de un partido sin estadísticas.',
       `Umbrales: una regla por familia y por fuente de la predicción (con cuotas / sin cuotas). La probabilidad del modelo se recalibra (Platt) con el histórico; el umbral parte de la probabilidad cuya versión recalibrada llega al 82 % y la cola (probabilidad ≥ umbral) debe acertar ≥ 82 % con al menos 80 casos y un límite inferior de Wilson (90 %) ≥ 78 %. Solo se publica la franja oro: la que acierta ≥ ${pc(cf.rules.minHitRate || 0.85)} en el histórico con el que se ajustó su regla (la franja plata, 80–85 %, acertó 79,9 % fuera de muestra y se retiró). Como mucho ${cf.rules.maxPerMatch || 2} pronósticos por partido, de temas distintos (resultado, goles, córners, tarjetas). Por encima del 93 % la selección se considera trivial y no se publica.`,
       `Validación por regla: un walk-forward mensual repite TODO el procedimiento cada mes con los partidos anteriores. Una regla (familia y fuente) solo se publica si acumula, fuera de muestra en los meses anteriores, al menos ${cf.rules.validation?.minN ?? 30} pronósticos con un acierto ≥ ${pc(cf.rules.validation?.minRate ?? 0.8)}; ${cf.rules.unvalidated ? `${n0(cf.rules.unvalidated)} reglas del procedimiento no lo cumplen y no se publican` : 'todas las reglas del procedimiento lo cumplen'}.` +
-        (t.excluded?.length ? ` Excluida de antemano: ${t.excluded.map((e) => `«${e.label.replace(/(\d)\.(\d)/g, '$1,$2').toLowerCase()}» (${e.reason})`).join('; ')}.` : ''),
+        (t.excluded?.length ? ` Excluida de antemano: ${t.excluded.map((e) => `«${esDecimals(e.label).toLowerCase()}» (${e.reason})`).join('; ')}.` : ''),
     );
     body.push(
       `Calibración frente a holdout: las reglas que se miden se ajustan solo con el 60 % más antiguo de los partidos${cal ? ` (${day(cal.from)} – ${day(cal.to)}, ${n0(cal.matches)} partidos)` : ''}, la exigencia se elige con una validación interna dentro de esa ventana y la validación por regla usa solo meses anteriores al holdout. El holdout (${day(h.from)} – ${day(h.to)}, ${n0(h.matches ?? 0)} partidos) no se usó para ajustar umbrales: ${rateWithCi(h)}${h.voids ? `; ${n0(h.voids)} nulos (empate no apuesta con empate)` : ''}.` +
@@ -183,11 +196,11 @@ export function dailySection(df: DailyFile | undefined, fam: DailyFamiliesSummar
     'Familias propias, mismo rigor: tiros a puerta totales y por equipo, tiros totales y faltas salen de las proyecciones binomial negativa (con partidos de días anteriores); los pronósticos de jugador («1+ tiro», «2+ tiros», «1+ tiro a puerta», «marca gol») de sus tasas por 90 minutos con líneas de jugador anteriores al partido, solo para quien tiene 60 o más minutos esperados, jugó alguno de los 2 últimos partidos de su equipo y suma 270 minutos. Cada familia y fuente (con cuotas / sin cuotas) se recalibra (Platt), solo se usa su franja oro (85 % o más en su histórico) y solo se publica si en el walk-forward mensual acumula al menos 30 pronósticos con un 80 % o más de acierto. Se resuelven con las estadísticas del partido (sin dato no se evalúa; con prórroga se excluye); si el jugador no juega, el pronóstico es nulo, como hacen las casas.',
   ];
   if (fam) {
-    const list = (xs: DailyFamiliesSummary['published']) => xs.map((x) => `${x.label} · ${x.source} (${n0(x.hits)}/${n0(x.n)})`).join('; ');
+    const list = (xs: DailyFamiliesSummary['published']) => xs.map((x) => `${esDecimals(x.label)} · ${x.source} (${n0(x.hits)}/${n0(x.n)})`).join('; ');
     body.push(
       `En este build: ${fam.published.length} reglas propias publicadas${fam.published.length ? ` — ${list(fam.published)}` : ''}.` +
         (fam.unvalidated.length ? ` No publicadas (sin validación suficiente fuera de muestra o sin franja oro): ${list(fam.unvalidated)}.` : '') +
-        (fam.discarded.length ? ` Sin regla (su probabilidad no llega a un 82 % recalibrado con muestra suficiente): ${fam.discarded.join('; ')}.` : ''),
+        (fam.discarded.length ? ` Sin regla (su probabilidad no llega a un 82 % recalibrado con muestra suficiente): ${fam.discarded.map(esDecimals).join('; ')}.` : ''),
     );
   }
   const t = df?.track;
@@ -196,11 +209,11 @@ export function dailySection(df: DailyFile | undefined, fam: DailyFamiliesSummar
     const b = t.baseline;
     body.push(
       `Récord fuera de muestra de esta misma regla de selección (walk-forward mensual del ${day(o.from)} al ${day(o.to)}, ${n0(o.matches ?? 0)} partidos; en cada mes, reglas ajustadas y validadas solo con lo anterior): ${rateWithCi(o)}${o.voids ? `, ${n0(o.voids)} nulos` : ''}.` +
-        (b && b.n > 0 ? ` Una estrategia fija SIN modelo (${b.label}) acierta ${rateWithCi(b)} en los mismos partidos: casi todo el acierto es estructural.` : ''),
+        (b && b.n > 0 ? ` Una estrategia fija SIN modelo (${esDecimals(b.label)}) acierta ${rateWithCi(b)} en los mismos partidos: casi todo el acierto es estructural.` : ''),
     );
     body.push(
       `Por categoría (acierto fuera de muestra frente a la tasa base de sus familias, es decir, su selección natural sin umbral): ${t.byCategory
-        .map((x) => `${x.label} ${pc(x.hitRate, 1)} (${n0(x.hits)}/${n0(x.n)}${x.voids ? `, ${n0(x.voids)} nulos` : ''}${x.baseRate !== undefined ? `; base ${pc(x.baseRate, 1)}` : ''})`)
+        .map((x) => `${esDecimals(x.label)} ${pc(x.hitRate, 1)} (${n0(x.hits)}/${n0(x.n)}${x.voids ? `, ${n0(x.voids)} nulos` : ''}${x.baseRate !== undefined ? `; base ${pc(x.baseRate, 1)}` : ''})`)
         .join('; ')}.`,
     );
     body.push(
@@ -209,7 +222,7 @@ export function dailySection(df: DailyFile | undefined, fam: DailyFamiliesSummar
     if (t.combos?.length) {
       body.push(
         `Combinadas: patas de partidos distintos (una por partido, primero las de lift positivo y como mucho 2 del mismo mercado); la probabilidad es el producto de las probabilidades recalibradas, suponiendo partidos independientes. Fuera de muestra, por día en que se pudieron formar: ${t.combos
-          .map((x) => `${x.label.toLowerCase()} ${pc(x.hitRate, 1)} (${n0(x.hits)}/${n0(x.days)} días; ${d(x.avgLegs, 1)} patas, cuota justa media ${d(x.avgFairOdds)})`)
+          .map((x) => `${esDecimals(x.label).toLowerCase()} ${pc(x.hitRate, 1)} (${n0(x.hits)}/${n0(x.days)} días; ${d(x.avgLegs, 1)} patas, cuota justa media ${d(x.avgFairOdds)})`)
           .join('; ')}. Una pata nula no cuenta; cuantas más patas, más días falla.`,
       );
     }
@@ -254,7 +267,7 @@ export function combo6Section(cf: Combo6File): ModelFile['sections'][number] {
     const cats = h.byCategory.filter((c) => c.legs > 0);
     body.push(
       `Historial FUERA DE MUESTRA de este build (la misma regla en cada día del ${day(h.from)} al ${day(h.to)}, con predicciones y reglas ajustadas solo con datos anteriores, cuotas de cierre y resultado a 90'): ${n0(h.days)} días con partidos, ${n0(h.combos)} combinadas, ${n0(h.hits)} acertadas de ${n0(h.settled)} resueltas (${pcI(h.hitRate, 1)}${ci}; el modelo esperaba ${pcI(h.expectedHitRate, 1)}); ${d(h.avgLegs)} patas de media, cuota media ${d(h.avgBookOdds)} (justa ${d(h.avgFairOdds)}); racha más larga sin acertar: ${n0(h.longestLosingStreak)}.${
-        cats.length ? ` Patas por categoría (acierto real / previsto): ${cats.map((c) => `${lcFirst(c.label)} ${pcI(c.hitRate, 1)} / ${pcI(c.expectedHitRate, 1)} (${n0(c.legs)})`).join(', ')}.` : ''
+        cats.length ? ` Patas por categoría (acierto real / previsto): ${cats.map((c) => `${lcFirst(esDecimals(c.label))} ${pcI(c.hitRate, 1)} / ${pcI(c.expectedHitRate, 1)} (${n0(c.legs)})`).join(', ')}.` : ''
       } Sin ROI: la mayoría de las patas no tienen cuota real de la casa.`,
     );
   } else {
@@ -299,7 +312,7 @@ export function longshotSection(lf: LongshotFile | undefined): ModelFile['sectio
         .map((r) => {
           const settled = r.bets - (r.voids ?? 0);
           const roi = r.roi ? `; ROI contra la cuota de cierre ${r.roi.roi >= 0 ? '+' : '−'}${d(Math.abs(r.roi.roi * 100), 1)} % (n = ${n0(r.roi.bets)})` : '; sin cuota de la casa, ROI no medible';
-          return `${lcFirst(r.label)}: ${n0(r.hits)} de ${n0(settled)} (${pcI(r.hitRate, 1)}; el modelo esperaba ${pcI(r.expectedHitRate, 1)}), cuota media ${d(r.avgOdds)}${roi}; racha más larga sin acertar ${r.longestLosingStreak ?? 0}`;
+          return `${lcFirst(esDecimals(r.label))}: ${n0(r.hits)} de ${n0(settled)} (${pcI(r.hitRate, 1)}; el modelo esperaba ${pcI(r.expectedHitRate, 1)}), cuota media ${d(r.avgOdds)}${roi}; racha más larga sin acertar ${r.longestLosingStreak ?? 0}`;
         })
         .join(' · ')}.`,
     );
@@ -331,7 +344,7 @@ export function longshotSection(lf: LongshotFile | undefined): ModelFile['sectio
     const ex = (t.byKind ?? []).filter((r) => r.excluded);
     body.push(
       ex.length
-        ? `Tipos que no se publican como recomendación (exigencia: ${GATE_MIN_N} apuestas resueltas fuera de muestra y que el límite superior de Wilson del acierto llegue al ${pcI(GATE_MIN_RATIO)} de lo que prometía el modelo): ${ex.map((r) => `${lcFirst(r.label)} (${r.excluded})`).join('; ')}.`
+        ? `Tipos que no se publican como recomendación (exigencia: ${GATE_MIN_N} apuestas resueltas fuera de muestra y que el límite superior de Wilson del acierto llegue al ${pcI(GATE_MIN_RATIO)} de lo que prometía el modelo): ${ex.map((r) => `${lcFirst(esDecimals(r.label))} (${r.excluded})`).join('; ')}.`
         : `Todos los tipos cumplen la exigencia mínima para publicarse (${GATE_MIN_N} apuestas resueltas fuera de muestra y acierto compatible con al menos el ${pcI(GATE_MIN_RATIO)} de lo prometido), lo que NO significa que sean rentables.`,
     );
   } else {
@@ -471,7 +484,7 @@ export function methodologySections(i: MethodologyInput): ModelFile['sections'] 
     title: 'Elo global',
     body: [
       'Un único rating Elo para todos los equipos de todas las competiciones, actualizado en orden cronológico: los partidos continentales e internacionales conectan la fuerza relativa entre ligas.',
-      `Estilo World Football Elo: ΔR = K·G·(W − We), con K = ${modelParam('elo.k', MODEL.eloK)} (×1,2 en competiciones continentales y ×0,9 en copas), ventaja de campo de ${modelParam('elo.homeAdv', MODEL.eloHomeAdv)} puntos y multiplicador por diferencia de goles G (1 con uno o ninguno, 1,5 con dos y (11 + dif)/8 con tres o más).`,
+      `Estilo World Football Elo: ΔR = K·G·(W − We), con K = ${esNum(modelParam('elo.k', MODEL.eloK))} (×1,2 en competiciones continentales y ×0,9 en copas), ventaja de campo de ${esNum(modelParam('elo.homeAdv', MODEL.eloHomeAdv))} puntos y multiplicador por diferencia de goles G (1 con uno o ninguno, 1,5 con dos y (11 + dif)/8 con tres o más).`,
       `Los equipos nuevos arrancan en ${MODEL.eloInit} + (tier − 5)·${MODEL.eloTierOffset} según el nivel de su liga doméstica; los recién ascendidos parten algo por debajo de la media de su liga. Los que solo aparecen en copas (categorías no cubiertas, incluso amateurs) arrancan con tier ${d(MODEL.cupOnlyTier, 0)} (${Math.round(MODEL.eloInit + (MODEL.cupOnlyTier - 5) * MODEL.eloTierOffset)} puntos)${Object.keys(CUP_ONLY_TIER).length ? `, y aún más abajo en las copas con rondas de clubes regionales (${Object.entries(CUP_ONLY_TIER).map(([id, t]) => `${ctx.compNames.get(id) ?? id}: ${Math.round(MODEL.eloInit + (t - 5) * MODEL.eloTierOffset)}`).join(', ')})` : ''}.`,
       'Las selecciones nacionales (Nations League) tienen su propio Elo y su propio ranking: el ranking Elo global se calcula solo entre clubes.',
       `El empate se modela explícitamente: P(empate) = base·exp(−(dif/escala)²), con base = ${d(s.eloBuild.drawParams.drawBase, 3)} y escala = ${Math.round(s.eloBuild.drawParams.drawScale)} ajustados por máxima verosimilitud.`,
@@ -483,7 +496,7 @@ export function methodologySections(i: MethodologyInput): ModelFile['sections'] 
     body: [
       'Modelo de Poisson bivariante de goles por liga: λ_local = base·ataque_local·defensa_visitante·ventaja_local y λ_visitante = base·ataque_visitante·defensa_local (ataque y defensa multiplicativos, 1 = media de la liga; defensa > 1 = encaja más).',
       `Corrección de Dixon-Coles para los marcadores bajos (0-0, 1-0, 0-1, 1-1) mediante el parámetro ρ ∈ [−0,2; 0,2]; en las ${dcs.length} ligas ajustadas ρ medio = ${d(rho, 3)} y la ventaja local media multiplica los goles del local por ${d(homeAdv)}.`,
-      `Ponderación temporal w = exp(−ξ·días) con ξ = ${modelParam('dc.xi', MODEL.dcXi)} (vida media ≈ ${halfLife} días) sobre una ventana de ${MODEL.dcWindowDays} días, y regularización hacia la media de la liga para equipos con pocos partidos.`,
+      `Ponderación temporal w = exp(−ξ·días) con ξ = ${esNum(modelParam('dc.xi', MODEL.dcXi))} (vida media ≈ ${halfLife} días) sobre una ventana de ${MODEL.dcWindowDays} días, y regularización hacia la media de la liga para equipos con pocos partidos.`,
       `En copas y competiciones continentales, si ambos equipos comparten liga doméstica se usa su Dixon-Coles; si no, un modelo Elo→goles: supremacía = ${d(s.eloGoal.a, 3)} goles por cada 100 puntos Elo y total = media de goles de sus ligas × estilo de cada equipo (+${d(s.eloGoal.c, 3)}·(dif/100)²), calibrado con ${n0(s.eloGoal.n)} partidos. Esta parte pesa el ${pc(ELO_GOAL_WEIGHT_FACTOR)} del peso de Dixon-Coles en el ensamble.`,
     ],
   });
@@ -521,8 +534,8 @@ export function methodologySections(i: MethodologyInput): ModelFile['sections'] 
     title: 'Córners, tarjetas, tiros y faltas: binomial negativa',
     body: [
       'Para córners, tarjetas, tiros, tiros a puerta, faltas y fueras de juego se estima la media de cada equipo cruzando lo que genera (en casa o fuera) con lo que concede su rival, relativo a la media de la competición.',
-      `Las tasas se contraen hacia la media con ${modelParam('stats.priorN', STAT_PRIOR_N)} partidos ficticios (shrinkage empírico-bayesiano) y los partidos se ponderan por antigüedad (vida media de ${modelParam('stats.halfLifeDays', HALF_LIFE_DAYS)} días). La contracción es más fuerte desde el 22-nov-2026 (antes 6 partidos ficticios, demasiado débil): en el holdout del 16-sep al 21-nov (1.713 partidos, mirado una sola vez) el Brier de córners bajó de 0,2463 a 0,2400 y el de tarjetas de 0,2372 a 0,2295.`,
-      `Árbitro designado (desde el 26-nov-2026): si se conoce antes del partido, las medias de tarjetas y faltas de los dos equipos se multiplican por su severidad, R = (observado + k·ē) / (esperado + k·ē) en sus partidos terminados ANTERIORES (todas las competiciones; esperado = media de la competición y temporada de cada uno), contraída hacia 1 con k = ${refereeOptions().kCards} partidos ficticios en tarjetas y ${refereeOptions().kFouls} en faltas. El 90 % central de los multiplicadores va de 0,90 a 1,10 en tarjetas y de 0,95 a 1,045 en faltas: es un ajuste pequeño. Hoy ESPN no publica el árbitro antes del partido, así que en los partidos próximos el multiplicador es 1 (sin cambio).`,
+      `Las tasas se contraen hacia la media con ${esNum(modelParam('stats.priorN', STAT_PRIOR_N))} partidos ficticios (shrinkage empírico-bayesiano) y los partidos se ponderan por antigüedad (vida media de ${esNum(modelParam('stats.halfLifeDays', HALF_LIFE_DAYS))} días). La contracción es más fuerte desde el 22-nov-2026 (antes 6 partidos ficticios, demasiado débil): en el holdout del 16-sep al 21-nov (1.713 partidos, mirado una sola vez) el Brier de córners bajó de 0,2463 a 0,2400 y el de tarjetas de 0,2372 a 0,2295.`,
+      `Árbitro designado (desde el 26-nov-2026): si se conoce antes del partido, las medias de tarjetas y faltas de los dos equipos se multiplican por su severidad, R = (observado + k·ē) / (esperado + k·ē) en sus partidos terminados ANTERIORES (todas las competiciones; esperado = media de la competición y temporada de cada uno), contraída hacia 1 con k = ${esNum(refereeOptions().kCards)} partidos ficticios en tarjetas y ${esNum(refereeOptions().kFouls)} en faltas. El 90 % central de los multiplicadores va de 0,90 a 1,10 en tarjetas y de 0,95 a 1,045 en faltas: es un ajuste pequeño. Hoy ESPN no publica el árbitro antes del partido, así que en los partidos próximos el multiplicador es 1 (sin cambio).`,
       'Estas variables están sobredispersas (varianza mayor que la media), así que se modelan con una binomial negativa cuya dispersión se estima por el método de momentos sobre los residuos. El total sale de convolucionar las dos distribuciones: líneas de más/menos, total exacto y quién tendrá más.',
     ],
   });
@@ -533,7 +546,7 @@ export function methodologySections(i: MethodologyInput): ModelFile['sections'] 
       'Nota de partido 0–10 transparente: parte de 6,0 y suma goles (+1,2), asistencias (+0,8), tiros a puerta (+0,3) y tiros (+0,1), y resta tarjetas y autogoles; los porteros suman paradas y portería a cero. El índice de forma (0–100) es una media exponencial de las notas en los 5 últimos partidos del equipo (0 si no jugó) más un bonus por minutos.',
       'Props por partido: minutos esperados (media exponencial de los últimos partidos) y probabilidad de marcar, asistir, marcar o asistir, ≥1 y ≥2 tiros, ≥1 y ≥2 tiros a puerta, ver tarjeta y cometer ≥2 faltas.',
       'Las tasas por 90 minutos se contraen hacia la media de su posición; los goles, además, hacia un xG aproximado a partir de tiros y tiros a puerta. Se escalan con los goles esperados del equipo en ese partido y con lo que concede el rival (tiros, tiros a puerta, tarjetas y faltas proyectados).',
-      `Factores del rival (desde el 26-nov-2026): en las props de tiros, tiros a puerta y tarjeta el nivel «a favor» del propio equipo se contrae con ${propsOppShrink().forN} partidos ficticios y lo que concede el rival con ${propsOppShrink().agN}. Las tasas del jugador ya llevan el nivel de su equipo; con ${propsOppShrink().agN} en los dos lados ese nivel se contraía dos veces y las props empeoraron tras el cambio del 22-nov. Las proyecciones de equipo publicadas no cambian.`,
+      `Factores del rival (desde el 26-nov-2026): en las props de tiros, tiros a puerta y tarjeta el nivel «a favor» del propio equipo se contrae con ${esNum(propsOppShrink().forN)} partidos ficticios y lo que concede el rival con ${esNum(propsOppShrink().agN)}. Las tasas del jugador ya llevan el nivel de su equipo; con ${esNum(propsOppShrink().agN)} en los dos lados ese nivel se contraía dos veces y las props empeoraron tras el cambio del 22-nov. Las proyecciones de equipo publicadas no cambian.`,
       `Bajas probables (desde el 26-nov-2026; sin alineaciones ni partes médicos, solo con partidos y líneas de jugador anteriores): un jugador expulsado en el último partido de su equipo en la MISMA competición se da por sancionado y no se publica en las props; un habitual (≥ ${pc(MODEL.availability.regularShare)} de los minutos en los ${MODEL.availability.regularGames} últimos partidos del equipo) que no jugó los 2 últimos tiene sus minutos esperados × ${d(MODEL.availability.minutesFactor.miss2)}, y si solo faltó al último y era de la misma competición, × ${d(MODEL.availability.minutesFactor.miss1s, 1)} (si era de otra competición se trata como rotación: sin cambio). Factores fijados con una exploración descriptiva de junio–julio de 2026 (T1, que queda dentro de muestra para este factor): en T1 un expulsado jugó el partido siguiente 0 de 35 veces y un habitual que faltó a los 2 últimos jugó el 23,5 % (n = 34).`,
     ],
   });
@@ -581,8 +594,8 @@ export function methodologySections(i: MethodologyInput): ModelFile['sections'] 
   sections.push({
     title: 'Apuestas de valor y criterio de Kelly fraccional',
     body: [
-      `Una selección es de valor cuando EV = p·cuota − 1 ≥ ${pc(MODEL.minEv)}, la probabilidad del modelo es al menos del ${pc(MODEL.minProb)} y la cuota no supera ${MODEL.maxOdds}. Se descartan los EV superiores al ${pc(MAX_EV)} (casi siempre información que el modelo no tiene o una cuota mal capturada) y los cruces sin Dixon-Coles.`,
-      `El stake sugerido usa el criterio de Kelly f = (p·cuota − 1)/(cuota − 1) en versión fraccional (${MODEL.kellyFraction} de Kelly) con un tope del ${pc(MODEL.kellyCap)} del bankroll, para reducir la varianza y el impacto de los errores del modelo.`,
+      `Una selección es de valor cuando EV = p·cuota − 1 ≥ ${pc(MODEL.minEv)}, la probabilidad del modelo es al menos del ${pc(MODEL.minProb)} y la cuota no supera ${esNum(MODEL.maxOdds)}. Se descartan los EV superiores al ${pc(MAX_EV)} (casi siempre información que el modelo no tiene o una cuota mal capturada) y los cruces sin Dixon-Coles.`,
+      `El stake sugerido usa el criterio de Kelly f = (p·cuota − 1)/(cuota − 1) en versión fraccional (${esNum(MODEL.kellyFraction)} de Kelly) con un tope del ${pc(MODEL.kellyCap)} del bankroll, para reducir la varianza y el impacto de los errores del modelo.`,
       `Cada selección lleva edge (p − 1/cuota), cuota justa y una confianza alta/media/baja. Hoy hay ${n0(i.valueBets)} selecciones de valor en los próximos ${UPCOMING_DAYS} días.`,
     ],
   });

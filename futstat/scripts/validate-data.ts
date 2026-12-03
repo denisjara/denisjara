@@ -2129,7 +2129,9 @@ const learningTuningCheck = obj(
 );
 
 const learningUpdates = obj(
-  { generatedAt: iso, recentBuilds: arr(iso, { max: 48 }) },
+  // recordedSince: inicio del registro de builds (el más antiguo que conserva builds.json); la página dice desde cuándo
+  // cuentan sus cifras si el registro no cubre los 7 días
+  { generatedAt: iso, recentBuilds: arr(iso, { max: 48 }), recordedSince: iso },
   // huecos entre builds de los últimos 7 días: nunca más de LEARNING_MAX_GAP_HOURS
   { dataUpdatedAt: iso, medianGapHours: num({ min: 0, max: LEARNING_MAX_GAP_HOURS }), maxGapHours: num({ min: 0, max: LEARNING_MAX_GAP_HOURS }) },
   (v, at, c) => {
@@ -2137,6 +2139,12 @@ const learningUpdates = obj(
     for (let i = 1; i < b.length; i++) if (!(b[i] < b[i - 1])) {
       fail(c, `${at}.recentBuilds`, 'no ordenados del más reciente al más antiguo (o repetidos)');
       break;
+    }
+    const since = Date.parse(String(v.recordedSince));
+    if (Number.isFinite(since)) {
+      if (b.some((t) => Number.isFinite(t) && t < since)) fail(c, `${at}.recordedSince`, 'posterior a un build de recentBuilds (el registro empieza en su build más antiguo)');
+      const gen = Date.parse(String(v.generatedAt));
+      if (Number.isFinite(gen) && since > gen) fail(c, `${at}.recordedSince`, 'posterior a generatedAt');
     }
     if (typeof v.medianGapHours === 'number' && typeof v.maxGapHours === 'number' && v.maxGapHours + 1e-9 < v.medianGapHours) fail(c, at, 'maxGapHours < medianGapHours');
     if ((v.medianGapHours === undefined) !== (v.maxGapHours === undefined)) fail(c, at, 'medianGapHours y maxGapHours van juntos');

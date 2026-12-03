@@ -4,6 +4,8 @@ import type { MatchSummary, TeamRef } from '../../types/data';
 import type { LiveScore } from '../lib/live';
 import { applyLive } from '../lib/live';
 import { pct, relativeDay, time, xg as fmtXg } from '../lib/format';
+import { provisionalScoreText, staleLiveTitle } from '../lib/staleness';
+import { useLiveFreshness } from '../lib/useLiveFreshness';
 import { cx } from './Card';
 import { TeamCrest } from './TeamCrest';
 import { FormChips } from './FormChips';
@@ -26,7 +28,7 @@ export interface MatchCardProps {
   delay?: number;
 }
 
-function TeamLine({ team, form, score, winner, showScore }: { team: TeamRef; form?: string; score?: number; winner?: boolean; showScore: boolean }) {
+function TeamLine({ team, form, score, winner, showScore, provisional }: { team: TeamRef; form?: string; score?: number; winner?: boolean; showScore: boolean; provisional?: boolean }) {
   return (
     <span className="flex min-w-0 items-center gap-2.5">
       <TeamCrest team={team} size={28} />
@@ -35,7 +37,7 @@ function TeamLine({ team, form, score, winner, showScore }: { team: TeamRef; for
       </span>
       {form && <FormChips form={form} size="xs" className="hidden shrink-0 min-[380px]:inline-flex" label={undefined} />}
       {showScore && (
-        <span className={cx('w-7 shrink-0 text-right font-display text-[26px] font-extrabold leading-none', winner ? 'text-ink-1' : 'text-ink-2')}>{score ?? 0}</span>
+        <span className={cx('w-7 shrink-0 text-right font-display text-[26px] font-extrabold leading-none', provisional ? 'text-ink-3' : winner ? 'text-ink-1' : 'text-ink-2')}>{score ?? 0}</span>
       )}
     </span>
   );
@@ -46,14 +48,17 @@ function TeamLine({ team, form, score, winner, showScore }: { team: TeamRef; for
  * (en vivo o final), barra 1X2, xG, +2.5, ambos marcan, marcador probable, pronóstico de alta confianza (chip discreto,
  * si lo hay), pick de valor y confianza.
  * Toda la tarjeta enlaza al análisis del partido.
+ * Un «en vivo» envejecido (lib/staleness) sale «Sin actualizar», sin realce de directo y con el marcador provisional.
  */
 export function MatchCard({ match: base, live, hideCompetition, hotThreshold = 85, className, delay }: MatchCardProps) {
   const m = applyLive(base, live);
+  const fresh = useLiveFreshness(m, live);
   const pr = m.prediction;
   const showScore = (m.status === 'live' || m.status === 'finished') && !!m.score;
   const homeWin = showScore && m.score!.home > m.score!.away;
   const awayWin = showScore && m.score!.away > m.score!.home;
-  const isLive = m.status === 'live';
+  const provisional = m.status === 'live' && fresh.stale;
+  const isLive = m.status === 'live' && !provisional;
   const title = `${m.home.name} contra ${m.away.name}`;
 
   return (
@@ -83,17 +88,26 @@ export function MatchCard({ match: base, live, hideCompetition, hotThreshold = 8
               <span className="num text-[15px] font-semibold text-ink-1">{time(m.date)}</span>
             </span>
           ) : (
-            <StatusPill status={m.status} detail={m.statusDetail} date={m.date} />
+            <StatusPill status={m.status} detail={m.statusDetail} date={m.date} freshness={fresh} />
           )}
         </div>
       </header>
 
       <h3 className="flex flex-col gap-2">
-        <Link to={matchHref(m)} className="stretched-link flex flex-col gap-2 focus-visible:outline-none" aria-label={`${title}: ver análisis`}>
-          <TeamLine team={m.home} form={m.homeForm} score={m.score?.home} winner={homeWin} showScore={showScore} />
-          <TeamLine team={m.away} form={m.awayForm} score={m.score?.away} winner={awayWin} showScore={showScore} />
+        <Link
+          to={matchHref(m)}
+          className="stretched-link flex flex-col gap-2 focus-visible:outline-none"
+          aria-label={`${title}${provisional ? `. ${staleLiveTitle(fresh)}` : ''}: ver análisis`}
+        >
+          <TeamLine team={m.home} form={m.homeForm} score={m.score?.home} winner={homeWin} showScore={showScore} provisional={provisional} />
+          <TeamLine team={m.away} form={m.awayForm} score={m.score?.away} winner={awayWin} showScore={showScore} provisional={provisional} />
         </Link>
       </h3>
+      {provisional && showScore && (
+        <p className="-mt-1 text-2xs text-warn" aria-hidden="true">
+          {provisionalScoreText(fresh)}
+        </p>
+      )}
 
       {pr ? (
         <>

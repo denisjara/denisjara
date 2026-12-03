@@ -150,6 +150,27 @@ describe('learning.json en la app', () => {
     expect(h.tuning.history).toHaveLength(mockLearningFile(NOW).tuning.history.length - 1);
   });
 
+  it('updates.recordedSince: se conserva si es coherente; un archivo anterior al campo usa la publicación más antigua', () => {
+    const raw = JSON.parse(JSON.stringify(mockLearningFile(NOW, { buildDays: 2 }))) as LearningFile;
+    const builds = raw.updates.recentBuilds;
+    expect((normalizeDataFile('learning.json', JSON.parse(JSON.stringify(raw))) as LearningFile).updates.recordedSince).toBe(raw.updates.recordedSince);
+    // anterior al campo: la más antigua de recentBuilds (lo único que consta), aunque vengan desordenadas
+    const old = JSON.parse(JSON.stringify(raw)) as LearningFile;
+    delete (old.updates as Partial<LearningFile['updates']>).recordedSince;
+    old.updates.recentBuilds = [...builds].reverse();
+    expect((normalizeDataFile('learning.json', old) as LearningFile).updates.recordedSince).toBe(builds[builds.length - 1]);
+    // sin publicaciones: generatedAt
+    const none = JSON.parse(JSON.stringify(old)) as LearningFile;
+    none.updates.recentBuilds = [];
+    expect((normalizeDataFile('learning.json', none) as LearningFile).updates.recordedSince).toBe(raw.updates.generatedAt);
+    // basura o posterior a una publicación conocida: nunca más tarde que la publicación más antigua
+    for (const bad of ['ayer', 7, builds[0]]) {
+      const x = JSON.parse(JSON.stringify(raw)) as LearningFile;
+      (x.updates as unknown as Record<string, unknown>).recordedSince = bad;
+      expect((normalizeDataFile('learning.json', x) as LearningFile).updates.recordedSince).toBe(builds[builds.length - 1]);
+    }
+  });
+
   it('bloque de portada: cifras incoherentes se descartan', () => {
     const learning = homeLearning(mockLearningFile(NOW));
     const ok = normalizeDataFile('home.json', { generatedAt: '2026-12-03T12:00:00Z', learning }) as HomeFile;

@@ -6,6 +6,7 @@ import { Disclaimer, EmptyState, ErrorState, SafeBlock, Skeleton, SkeletonCard, 
 import { DataError, isValidNumericId, useMatch } from '../../lib/data';
 import { applyLive, useLiveScores } from '../../lib/live';
 import { timeAgo } from '../../lib/format';
+import { useLiveFreshness } from '../../lib/useLiveFreshness';
 import { MatchHeader } from './MatchHeader';
 import { AnalysisTab } from './AnalysisTab';
 import { MarketsTab } from './MarketsTab';
@@ -67,8 +68,8 @@ function NoAnalysis({ matchId }: { matchId?: string }) {
         title="Partido sin análisis"
         description={
           <>
-            Todavía no hemos publicado el análisis de este partido{matchId && isValidNumericId(matchId) ? ` (ID ${matchId})` : ''}. Los análisis completos se generan cada día para los
-            partidos de los próximos días y los jugados recientemente.
+            Todavía no hemos publicado el análisis de este partido{matchId && isValidNumericId(matchId) ? ` (ID ${matchId})` : ''}. Los análisis completos se generan en cada
+            actualización (aproximadamente cada hora) para los partidos de los próximos días y los jugados recientemente.
           </>
         }
         action={
@@ -93,6 +94,8 @@ export default function MatchPage() {
   const liveInput = useMemo<MatchSummary[] | undefined>(() => (data ? [data.match] : undefined), [data]);
   const liveScores = useLiveScores(liveInput);
   const match = useMemo(() => (data ? applyLive(data.match, liveScores[data.match.id]) : undefined), [data, liveScores]);
+  // «en vivo» envejecido (versión portátil sin conexión, web abierta sin recargar): sin minuto ni pulso, marcador provisional
+  const freshness = useLiveFreshness(match, data ? liveScores[data.match.id] : undefined, data?.generatedAt);
   const finished = match?.status === 'finished';
 
   const [rawTab, setTab] = useUrlTab<TabId>(TAB_IDS, finished ? 'resultado' : 'analisis');
@@ -129,7 +132,7 @@ export default function MatchPage() {
   return (
     <div className="space-y-6">
       <SafeBlock label="Marcador y probabilidades">
-        <MatchHeader file={file} match={match} />
+        <MatchHeader file={file} match={match} freshness={freshness} />
       </SafeBlock>
 
       <SafeBlock label="Alta confianza">
@@ -163,7 +166,7 @@ export default function MatchPage() {
 
       <p className="flex items-center gap-1.5 text-[12px] text-ink-3">
         <History className="h-3.5 w-3.5" aria-hidden="true" />
-        Análisis generado {timeAgo(file.generatedAt)} · los datos se actualizan cada día.
+        Análisis generado {timeAgo(file.generatedAt)} · los datos se actualizan aproximadamente cada hora.
       </p>
       <Disclaimer />
     </div>

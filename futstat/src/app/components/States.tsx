@@ -80,7 +80,7 @@ export function ErrorState({ error, title, onRetry, className, compact, home = !
   const notFound = error instanceof DataError && error.notFound;
   const t = title ?? (notFound ? 'No hay datos disponibles' : 'No se pudieron cargar los datos');
   const msg = notFound
-    ? 'Este análisis todavía no se ha publicado. Los datos se actualizan cada día.'
+    ? 'Este análisis todavía no se ha publicado. Los datos se actualizan aproximadamente cada hora.'
     : error instanceof DataError
       ? error.message
       : 'Inténtalo de nuevo en unos segundos.';

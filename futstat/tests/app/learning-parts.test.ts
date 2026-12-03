@@ -13,7 +13,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { LearningFile, LearningLive, LearningParam, LearningRound, LearningTuning, LearningUpdates, LearningWeek } from '../../src/types/data';
 import { normalizeDataFile } from '../../src/app/lib/sanitize';
-import { MIN_WEEK_N, VOIDED_NOTE } from '../../src/app/lib/learning';
+import { MIN_WEEK_N, VOIDED_NOTE, accuracyHint } from '../../src/app/lib/learning';
 import { mockLearningFile } from '../../scripts/mock-learning';
 
 afterAll(() => {
@@ -34,6 +34,7 @@ type Parts = {
   RoundsTimeline: (p: { rounds: LearningRound[] }) => ReactElement;
   ParamsList: (p: { params: LearningParam[]; history: LearningTuning['history'] }) => ReactElement;
   CadenceStrip: (p: { updates: LearningUpdates; now: number }) => ReactElement;
+  BacktestBlock: (p: { backtest: LearningFile['backtest'] }) => ReactElement;
 };
 const P = (await import(path.resolve(__dirname, '../../src/app/pages/learning/parts.tsx'))) as Parts;
 
@@ -138,5 +139,41 @@ describe('bloques de la página Aprendizaje', () => {
     // el render en servidor usa el ancho por defecto (600 px): caben todas, en orden y sin pisarse
     expect(labels).toHaveLength(dashed);
     for (let i = 1; i < labels.length; i++) expect(labels[i].x).toBeGreaterThan(labels[i - 1].x + labels[i - 1].t.length * 6);
+  });
+
+  it('«Acierto 1X2» compara modelo y mercado en los MISMOS partidos con cuota (en vivo y reconstruido)', () => {
+    // el caso del hallazgo: el modelo acierta 66,7 % en 3 partidos, pero en los 2 con cuota empata con el mercado
+    const market = { n: 2, accuracy: 0.5, modelAccuracy: 0.5, rps: 0.28105, modelRps: 0.28022 };
+    const totals = { n: 3, accuracy: 0.66667, rps: 0.204, brier: 0.439, logLoss: 0.9, market };
+    expect(accuracyHint(totals)).toBe('mod. 50,0% · merc. 50,0% (2 p.)');
+    expect(accuracyHint({})).toBe('sin cuotas');
+    expect(accuracyHint({ market: { ...market, n: 0 } })).toBe('sin cuotas');
+
+    const f = file();
+    const live = text(html(createElement(P.LiveBlock, { live: { ...f.live, totals } })));
+    expect(live).toMatch(/Acierto 1X2 66,7% mod\. 50,0% · merc\. 50,0% \(2 p\.\)/);
+    expect(live).toMatch(/RPS 0,204 mod\. 0,280 · merc\. 0,281/);
+    expect(live).not.toMatch(/mercado 50,0%/);
+    const noOdds = text(html(createElement(P.LiveBlock, { live: { ...f.live, totals: { ...totals, market: undefined } } })));
+    expect(noOdds).toMatch(/Acierto 1X2 66,7% sin cuotas/);
+
+    // backtest: 53,5 % en 3.416 partidos; en los 3.172 con cuota, modelo 53,8 % y mercado 53,6 %
+    const bt = { ...f.backtest, totals: { n: 3416, accuracy: 0.53513, rps: 0.198, brier: 0.575, logLoss: 0.97, market: { n: 3172, accuracy: 0.53562, modelAccuracy: 0.53846, rps: 0.196, modelRps: 0.197 } } };
+    const b = text(html(createElement(P.BacktestBlock, { backtest: bt })));
+    expect(b).toMatch(/Acierto 1X2 53,5% mod\. 53,8% · merc\. 53,6% \(3\.172 p\.\)/);
+    expect(text(html(createElement(P.BacktestBlock, { backtest: { ...bt, totals: { ...bt.totals, market: undefined } } })))).toMatch(/Acierto 1X2 53,5% sin cuotas/);
+  });
+
+  it('«Por versión del modelo»: un día, una fecha; un tramo se puede partir tras el guion, nunca dentro de una fecha', () => {
+    const f = file();
+    const v = f.live.byVersion[0];
+    expect(v).toBeDefined();
+    const one = html(createElement(P.LiveBlock, { live: { ...f.live, byVersion: [{ ...v, from: '2026-12-03', to: '2026-12-03' }] } }));
+    expect(one).toContain('<span class="whitespace-nowrap">jue 3 dic</span>');
+    expect(text(one)).not.toMatch(/jue 3 dic – jue 3 dic/);
+    const span = html(createElement(P.LiveBlock, { live: { ...f.live, byVersion: [{ ...v, from: '2026-11-30', to: '2026-12-03' }] } }));
+    expect(span).toContain('<span class="whitespace-nowrap">lun 30 nov –</span> <span class="whitespace-nowrap">jue 3 dic</span>');
+    // la rejilla Calibración | versión: a partes desiguales desde xl (las seis columnas caben a 1280 px), iguales desde 2xl
+    expect(span).toContain('xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] 2xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]');
   });
 });

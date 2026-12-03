@@ -13,6 +13,7 @@ import { combo6LegsByKickoff, combo6Started, combo6Totals } from '../lib/combo6'
 import { localizeDecimals } from '../lib/picks';
 import { groupMatchesByCompetition } from '../lib/competitions';
 import { ev as fmtEv, fromDayKey, int, kickoff, longDate, num, odds as fmtOdds, pct, plural, capitalize, relativeDay, shortDate, sumFinite } from '../lib/format';
+import { countLive, homeDays, isStaleLive, lastDataAt, rebaseHeadline, useClock, type HomeDays } from '../lib/staleness';
 import {
   Card,
   Combo6CategoryBadge,
@@ -94,7 +95,12 @@ function FocusMatch({ match: m }: { match: MatchSummary }) {
   );
 }
 
-function DayHero({ home, liveCount }: { home: HomeFile; liveCount: number }) {
+/**
+ * Cabecera del día. La fecha y «hoy / mañana» siguen el día de los DATOS (`days`, de home.generatedAt): si no es hoy
+ * (versión portátil sin conexión, web sin actualizar) se muestra ese día con un aviso ámbar y nunca se llama «hoy» a los
+ * partidos de un día anterior.
+ */
+function DayHero({ home, liveCount, days }: { home: HomeFile; liveCount: number; days: HomeDays }) {
   const { data: meta } = useMeta();
   const mh = home.modelHeadline;
   const ch = home.confidenceHeadline;
@@ -107,7 +113,7 @@ function DayHero({ home, liveCount }: { home: HomeFile; liveCount: number }) {
       <div className="relative grid gap-6 p-4 sm:p-6 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
         <div className="min-w-0">
           <div className="eyebrow flex flex-wrap items-center gap-2 text-accent-text">
-            <span>{capitalize(longDate(new Date()))}</span>
+            <span>{capitalize(longDate(days.day))}</span>
             {liveCount > 0 && (
               <span className="inline-flex items-center gap-1.5 rounded bg-live/15 px-1.5 py-0.5 text-live">
                 <span className="h-1.5 w-1.5 animate-live-pulse rounded-full bg-live" aria-hidden="true" />
@@ -115,20 +121,27 @@ function DayHero({ home, liveCount }: { home: HomeFile; liveCount: number }) {
               </span>
             )}
           </div>
+          {days.note && (
+            <p role="note" className="mt-2 flex max-w-xl items-start gap-2 rounded-lg border border-warn/50 bg-warn/[0.08] px-3 py-2 text-[12.5px] leading-snug text-ink-2">
+              <History className="mt-px h-3.5 w-3.5 shrink-0 text-warn" aria-hidden="true" />
+              <span>{days.note}</span>
+            </p>
+          )}
           <h1 className="display mt-2 text-[40px] text-ink-1 sm:text-[56px]">
             La jornada <span className="text-accent-text">en datos</span>
           </h1>
           <p className="mt-2 max-w-xl text-[14px] text-ink-2">
-            {plural(home.today.filter(isPlayable).length, 'partido')} hoy y {plural(home.tomorrow.filter(isPlayable).length, 'partido')} mañana, analizados con un ensamble Dixon-Coles + Elo + mercado.
+            {plural(home.today.filter(isPlayable).length, 'partido')} {days.today.inline} y {plural(home.tomorrow.filter(isPlayable).length, 'partido')} {days.tomorrow.inline},
+            analizados con un ensamble Dixon-Coles + Elo + mercado.
           </p>
           {home.highlights.length > 0 && (
             <div className="mt-5">
-              <h2 className="eyebrow mb-2">Titulares del día</h2>
+              <h2 className="eyebrow mb-2">{days.stale ? `Titulares del ${shortDate(days.day)}` : 'Titulares del día'}</h2>
               <ol className="grid gap-2 sm:grid-cols-2">
                 {home.highlights.slice(0, 6).map((h, i) => (
                   <li key={i} className={cx('gap-3 rounded-lg border border-line bg-surface-2/60 px-3 py-2.5 text-[13px] leading-snug text-ink-1', i >= 3 ? 'hidden sm:flex' : 'flex')}>
                     <span className="num mt-px shrink-0 text-[11px] font-semibold text-accent-text">{String(i + 1).padStart(2, '0')}</span>
-                    <span>{h}</span>
+                    <span>{rebaseHeadline(h, days)}</span>
                   </li>
                 ))}
               </ol>
@@ -633,11 +646,16 @@ export default function HomePage() {
   const { data: meta } = useMeta();
   const [day, setDay] = useState<'hoy' | 'manana'>('hoy');
   const [showAllPopular, setShowAllPopular] = useState(false);
+  // reloj compartido con las filas (mismo instante para «N en vivo» y para cada «Sin actualizar»)
+  const now = useClock();
 
   const allToday = useMemo(() => [...(home?.today ?? []), ...(home?.popular ?? [])], [home]);
   const liveScores = useLiveScores(allToday);
   const today = useMemo(() => withLive(home?.today ?? [], liveScores), [home, liveScores]);
-  const liveCount = today.filter((m) => m.status === 'live').length;
+  // «N en vivo»: los «en vivo» envejecidos (saque hace > 3 h sin dato reciente) no cuentan; misma regla que las filas
+  const liveCount = countLive(today, (m) => isStaleLive(m, now, lastDataAt({ live: liveScores[m.id], compId: m.compId, meta, fallback: home?.generatedAt })));
+  // día de los datos frente a hoy (zona del usuario)
+  const days = useMemo(() => homeDays(home?.generatedAt, now, meta?.dataUpdatedAt), [home?.generatedAt, now, meta?.dataUpdatedAt]);
 
   const dayMatches = day === 'hoy' ? today : home?.tomorrow ?? [];
   const groups = useMemo(() => groupMatchesByCompetition(dayMatches, meta?.competitions), [dayMatches, meta]);
@@ -650,7 +668,7 @@ export default function HomePage() {
   return (
     <div className="space-y-10">
       <SafeBlock label="Resumen del día">
-        <DayHero home={home} liveCount={liveCount} />
+        <DayHero home={home} liveCount={liveCount} days={days} />
       </SafeBlock>
 
       {home.daily && home.daily.top.length > 0 && <DailyTeaser daily={home.daily} />}
@@ -699,7 +717,7 @@ export default function HomePage() {
       <Section
         id="agenda"
         eyebrow="Agenda"
-        title={day === 'hoy' ? 'Hoy' : 'Mañana'}
+        title={day === 'hoy' ? days.today.title : days.tomorrow.title}
         icon={<Radio />}
         description="Todos los partidos agrupados por competición, con la predicción del modelo."
         action={
@@ -708,8 +726,8 @@ export default function HomePage() {
             value={day}
             onChange={setDay}
             options={[
-              { value: 'hoy', label: 'Hoy', count: home.today.length },
-              { value: 'manana', label: 'Mañana', count: home.tomorrow.length },
+              { value: 'hoy', label: days.today.title, count: home.today.length },
+              { value: 'manana', label: days.tomorrow.title, count: home.tomorrow.length },
             ]}
           />
         }
@@ -721,7 +739,12 @@ export default function HomePage() {
             ))}
           </div>
         ) : (
-          <EmptyState icon={<CalendarClock />} title={day === 'hoy' ? 'Hoy no hay partidos' : 'Mañana no hay partidos'} description="Consulta el calendario para ver los próximos días." action={<Link to="/partidos" className="btn">Abrir calendario</Link>} />
+          <EmptyState
+            icon={<CalendarClock />}
+            title={days.stale ? `Sin partidos ${(day === 'hoy' ? days.today : days.tomorrow).inline}` : day === 'hoy' ? 'Hoy no hay partidos' : 'Mañana no hay partidos'}
+            description="Consulta el calendario para ver los próximos días."
+            action={<Link to="/partidos" className="btn">Abrir calendario</Link>}
+          />
         )}
       </Section>
 

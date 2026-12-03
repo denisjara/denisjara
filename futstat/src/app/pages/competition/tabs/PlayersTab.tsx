@@ -8,7 +8,7 @@ export function PlayersTab({ data }: { data: CompetitionFile }) {
   return (
     <Section
       id="comp-players"
-      eyebrow="Estado de forma diario"
+      eyebrow="Estado de forma"
       title="Jugadores"
       icon={<Users />}
       description="Goles, asistencias, tiros, tarjetas y faltas de los jugadores más destacados de la competición. La forma combina rendimiento reciente (ponderado por recencia) y minutos."

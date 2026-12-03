@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ClipboardCopy, Info, Layers, TrendingDown, Zap } from 'lucide-react';
-import type { Combo6Category, Combo6Combo, Combo6File, Combo6History } from '../../../types/data';
+import type { Combo6Category, Combo6Combo, Combo6Day, Combo6File, Combo6History } from '../../../types/data';
 import {
   COMBO6_CATEGORY_LABEL,
   COMBO6_DEFAULT_RULE,
@@ -18,6 +18,34 @@ import { COMBO6_CATEGORY_ICON, Card, Combo6LegRow, Meter, ResultMark, ciText, cx
 const finite = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 
 // ---------------------------------------------------------------------------
+// Textos con número (concordancia con la cifra: «1 partido analizado», «2 partidos analizados»)
+// ---------------------------------------------------------------------------
+type DayCounts = Combo6Day['counts'];
+
+/** Antetítulo de la combinada del día: «15 partidos con patas de 15 analizados» · «1 partido con patas de 1 analizado». */
+export function combo6CountsEyebrow(c: Pick<DayCounts, 'matches' | 'eligibleMatches'>): string {
+  return `${plural(c.eligibleMatches, 'partido')} con patas de ${int(c.matches)} ${c.matches === 1 ? 'analizado' : 'analizados'}`;
+}
+
+/** Cuentas bajo «no hay combinada»: «1 partido analizado · 1 partido con alguna pata · 6 patas candidatas». */
+export function combo6CountsLine(c: DayCounts): string {
+  return [
+    plural(c.matches, 'partido analizado', 'partidos analizados'),
+    `${plural(c.eligibleMatches, 'partido')} con alguna pata`,
+    plural(c.candidateLegs, 'pata candidata', 'patas candidatas'),
+  ].join(' · ');
+}
+
+/** Título de la lista del historial: «Última combinada» (una) o «Últimas 14 combinadas». */
+export const recentCombosTitle = (n: number) => (n === 1 ? 'Última combinada' : `Últimas ${int(n)} combinadas`);
+
+/** Aviso de cuotas estimadas de una combinada con alguna pata sin precio de la casa. */
+export function estimatedOddsText(estimated: number, legs: number): string {
+  if (estimated >= legs) return legs === 1 ? 'La cuota es estimada (la justa menos el margen típico): compruébala en tu casa.' : 'Todas las cuotas son estimadas (la justa menos el margen típico): compruébalas en tu casa.';
+  return estimated === 1 ? `1 de ${int(legs)} cuotas es estimada: compruébala en tu casa.` : `${int(estimated)} de ${int(legs)} cuotas son estimadas: compruébalas en tu casa.`;
+}
+
+// ---------------------------------------------------------------------------
 // Aviso fijo
 // ---------------------------------------------------------------------------
 /** Aviso honesto fijo (no se puede cerrar): la mayoría de días se pierde; cada pata paga el margen; +18. */
@@ -32,7 +60,7 @@ export function Combo6Warning({ history, compact, className }: { history?: Combo
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn" aria-hidden="true" />
       <p className="min-w-0 leading-snug">
         <strong className="font-semibold text-ink-1">La mayoría de los días se pierde.</strong>
-        {oneIn ? ` En el historial acertó 1 de cada ${int(oneIn)} combinadas.` : ''} Cada pata paga el margen de la casa y el margen se multiplica: a la larga, pierde
+        {oneIn ? ` En el historial acertó 1 de cada ${plural(oneIn, 'combinada')}.` : ''} Cada pata paga el margen de la casa y el margen se multiplica: a la larga, pierde
         dinero. Solo mayores de 18 años (+18).
       </p>
     </div>
@@ -171,7 +199,7 @@ export function ComboTicket({ combo, now, day, dayLabel, main }: ComboTicketProp
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-2">
             <span>{plural(legs.length, 'pata')}</span>
             <span aria-hidden="true">·</span>
-            <span>{plural(t.categories, 'mercado')} distintos</span>
+            <span>{plural(t.categories, 'mercado distinto', 'mercados distintos')}</span>
             <span aria-hidden="true">·</span>
             <span>{plural(comps, 'competición', 'competiciones')}</span>
             {span && (
@@ -216,11 +244,7 @@ export function ComboTicket({ combo, now, day, dayLabel, main }: ComboTicketProp
               </span>
               <span className="mt-1.5 flex items-start gap-1 text-2xs leading-snug text-ink-2">
                 <Info className="mt-px h-3 w-3 shrink-0 text-ink-3" aria-hidden="true" />
-                {estimated
-                  ? t.estimatedLegs === legs.length
-                    ? 'Todas las cuotas son estimadas (la justa menos el margen típico): compruébalas en tu casa.'
-                    : `${int(t.estimatedLegs)} de ${int(legs.length)} cuotas son estimadas: compruébalas en tu casa.`
-                  : 'Todas son cuotas de la casa (DraftKings vía ESPN). Pueden haber cambiado.'}
+                {estimated ? estimatedOddsText(t.estimatedLegs, legs.length) : 'Todas son cuotas de la casa (DraftKings vía ESPN). Pueden haber cambiado.'}
               </span>
             </div>
 
@@ -503,7 +527,7 @@ export function HistoryBlock({ history: h, now }: { history: Combo6History; now:
 
       {h.recent.length > 0 && (
         <div>
-          <h3 className="mb-2 font-display text-[17px] font-bold uppercase text-ink-1">Últimas {int(h.recent.length)} combinadas</h3>
+          <h3 className="mb-2 font-display text-[17px] font-bold uppercase text-ink-1">{recentCombosTitle(h.recent.length)}</h3>
           <RecentCombos items={h.recent} now={now} />
         </div>
       )}

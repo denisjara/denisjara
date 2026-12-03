@@ -1,7 +1,7 @@
 /**
  * learning.json de prueba (public/mock-data): registro en vivo sintético pero coherente (marcadores simulados con
  * Poisson, cuotas con margen, partidos pendientes), backtest reconstruido por semanas, tres rondas de autoajuste y builds
- * casi horarios con algún hueco. Se construye con las MISMAS funciones que el build (pipeline/learning/publish.ts), así
+ * casi horarios con algún hueco (8 días de registro; `buildDays` lo acorta). Se construye con las MISMAS funciones que el build (pipeline/learning/publish.ts), así
  * que pasa el validador igual que la salida real. Cubre a propósito los casos límite del contrato:
  *  - predicciones ANULADAS: cerradas (aplazado, cancelado, reprogramado) y sin resultado 7+ días después del inicio;
  *  - la semana en curso (`partial`), porque `now` cae a mitad de semana;
@@ -168,7 +168,7 @@ function round(id: string, at: number, slot: number, opts: RoundOpts = {}): Tuni
 }
 
 /** learning.json de prueba en `now`. */
-export function mockLearningFile(now: Date, opts: { empty?: boolean; seed?: number; generatedAt?: string } = {}): LearningFile {
+export function mockLearningFile(now: Date, opts: { empty?: boolean; seed?: number; generatedAt?: string; buildDays?: number } = {}): LearningFile {
   const rng = mulberry32(opts.seed ?? 20261203);
   const t = now.getTime();
   const records: LedgerRecord[] = [];
@@ -232,9 +232,12 @@ export function mockLearningFile(now: Date, opts: { empty?: boolean; seed?: numb
         overrides: Object.fromEntries(history.filter((h) => registry.has(h.paramId)).map((h) => [h.paramId, h.to])),
         history,
       };
+  // registro de builds de `buildDays` días (por defecto 8: cubre los 7 días de la cadencia, el estado normal); con menos,
+  // la página dice desde cuándo hay registro (updates.recordedSince)
   const builds: string[] = [];
   if (!opts.empty) {
-    for (let x = t - 3 * DAY; x < t - 30 * 60_000; x += H * (rng() < 0.08 ? 3 : 1)) builds.push(new Date(x + Math.floor(rng() * 20) * 60_000).toISOString());
+    const days = opts.buildDays ?? 8;
+    for (let x = t - days * DAY; x < t - 30 * 60_000; x += H * (rng() < 0.08 ? 3 : 1)) builds.push(new Date(x + Math.floor(rng() * 20) * 60_000).toISOString());
   }
   const generatedAt = opts.generatedAt ?? now.toISOString();
   return buildLearningFile({

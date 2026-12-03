@@ -265,7 +265,7 @@ export function ModelTab({ data }: { data: CompetitionFile }) {
           </li>
         </ul>
       </Card>
-      <Note>Muestra: {int(bt.matches)} partidos entre {shortDate(bt.from)} y {shortDate(bt.to)}. Métricas recalculadas a diario.</Note>
+      <Note>Muestra: {int(bt.matches)} partidos entre {shortDate(bt.from)} y {shortDate(bt.to)}. Métricas recalculadas en cada actualización (aproximadamente cada hora).</Note>
     </div>
   );
 }

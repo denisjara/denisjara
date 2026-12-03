@@ -6,6 +6,7 @@ import { useCompetitions, useHome, useMeta } from '../lib/data';
 import { LIVE_ENABLED, useLiveScores, withLive } from '../lib/live';
 import { byTier, groupCompetitions, groupMatchesByCompetition } from '../lib/competitions';
 import { addDays, capitalize, dayKey, fromDayKey, longDate, normalizeText, plural } from '../lib/format';
+import { isStaleLive, lastDataAt, useClock } from '../lib/staleness';
 import { Disclaimer, EmptyState, ErrorState, MatchGroup, MatchRow, PageHeader, SegmentedControl, Skeleton, cx } from '../components';
 
 const PAST_DAYS = 3;
@@ -167,7 +168,11 @@ export default function CalendarPage() {
 
   const grouped = useMemo(() => groupMatchesByCompetition(filtered, meta?.competitions), [filtered, meta]);
   const byTime = useMemo(() => [...filtered].sort((a, b) => a.date.localeCompare(b.date) || a.compName.localeCompare(b.compName)), [filtered]);
-  const liveCount = filtered.filter((m) => m.status === 'live').length;
+  // «N en vivo» sin los «en vivo» envejecidos (saque hace > 3 h sin dato reciente): misma regla que las filas (lib/staleness)
+  const clock = useClock(filtered.some((m) => m.status === 'live'));
+  const liveCount = filtered.filter(
+    (m) => m.status === 'live' && !isStaleLive(m, clock, lastDataAt({ live: live[m.id], compId: m.compId, meta, fallback: home?.generatedAt })),
+  ).length;
   const valueCount = dayMatches.filter((m) => m.prediction?.pick).length;
 
   const loading = !meta || (!fromHome && multi.loading && Object.keys(multi.data).length === 0);

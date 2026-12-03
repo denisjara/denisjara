@@ -152,7 +152,7 @@ export function SimulationTab({ data }: { data: CompetitionFile }) {
       {sims.map((s) => (
         <SimulationBlock key={s.group} sim={s} multi={sims.length > 1} fallbackColumns={data.meta.simulationColumns} />
       ))}
-      <Note>Las probabilidades se recalculan cada día con los resultados nuevos. Las zonas exactas (Champions, descenso…) dependen del reglamento de cada competición.</Note>
+      <Note>Las probabilidades se recalculan en cada actualización (aproximadamente cada hora) con los resultados nuevos. Las zonas exactas (Champions, descenso…) dependen del reglamento de cada competición.</Note>
     </div>
   );
 }

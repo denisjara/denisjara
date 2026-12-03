@@ -1993,6 +1993,18 @@ function normLearningParam(p: Obj): LearningParam | undefined {
 /** Horas entre publicaciones: solo valores que learning.json puede publicar (huecos de los últimos 7 días). */
 const gapHours = (x: unknown): number | undefined => nonNegNum(x, LEARNING_MAX_GAP_HOURS);
 
+/**
+ * Inicio del registro de publicaciones (updates.recordedSince). Los archivos anteriores a este campo no lo traen: se
+ * toma la publicación más antigua de recentBuilds (lo único que consta) y, sin ninguna, generatedAt. Nunca posterior a
+ * una publicación conocida ni a generatedAt (si lo fuera, se corrige a la más antigua de las dos).
+ */
+function recordedSinceOf(x: unknown, recentBuilds: readonly string[], generatedAt: string): string {
+  const oldest = recentBuilds.length ? recentBuilds.reduce((a, b) => (Date.parse(b) < Date.parse(a) ? b : a)) : undefined;
+  let since = validDate(x) ?? oldest ?? generatedAt;
+  for (const cap of [oldest, validDate(generatedAt)]) if (cap !== undefined && Date.parse(cap) < Date.parse(since)) since = cap;
+  return since;
+}
+
 function normLearning(v: Obj): LearningFile {
   const live = isObj(v.live) ? v.live : {};
   const bt = isObj(v.backtest) ? v.backtest : {};
@@ -2009,6 +2021,10 @@ function normLearning(v: Obj): LearningFile {
   const median = gapHours(up.medianGapHours);
   const max = gapHours(up.maxGapHours);
   const gaps = median !== undefined && max !== undefined && max >= median ? { medianGapHours: median, maxGapHours: max } : {};
+  const upGenerated = validDate(up.generatedAt) ?? str(v.generatedAt);
+  const recentBuilds = strList(up.recentBuilds, 48)
+    .filter((b) => validDate(b))
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
   const out: LearningFile = {
     ...(v as object),
     generatedAt: str(v.generatedAt),
@@ -2056,11 +2072,10 @@ function normLearning(v: Obj): LearningFile {
       rule: strList(tn.rule, 20).map((x) => sentence(x, 500)),
     },
     updates: {
-      generatedAt: validDate(up.generatedAt) ?? str(v.generatedAt),
+      generatedAt: upGenerated,
       dataUpdatedAt: validDate(up.dataUpdatedAt),
-      recentBuilds: strList(up.recentBuilds, 48)
-        .filter((b) => validDate(b))
-        .sort((a, b) => Date.parse(b) - Date.parse(a)),
+      recentBuilds,
+      recordedSince: recordedSinceOf(up.recordedSince, recentBuilds, upGenerated),
       ...gaps,
     },
     links: list(

@@ -2,7 +2,7 @@
  * Piezas de la página «Aprendizaje» (/aprendizaje). Utilidades puras en lib/learning.ts.
  * Dos series que nunca se mezclan: «En vivo» (registrado antes del partido) y «Reconstruido (backtest)».
  */
-import { useMemo, useState, type ReactNode } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowDownRight,
@@ -28,19 +28,26 @@ import { localizeDecimals } from '../../lib/picks';
 import {
   MIN_WEEK_N,
   VOIDED_NOTE,
+  accuracyHint,
+  beforeSinceText,
   cadence,
   cadenceAxis,
+  cadenceCaption,
+  cadenceCoverage,
   cadenceDayLabels,
+  cadenceWindowText,
   challengerEvidence,
   chronological,
   dayKeyTime,
   dayText,
   everyText,
   groupByParam,
+  last24hText,
   lastWeeksText,
   learningHeadline,
   liveCountsText,
   liveWaitingText,
+  medianNoteText,
   paramLabel,
   roundSummary,
   storedHint,
@@ -220,7 +227,8 @@ export function StatusHero({ file, now }: { file: LearningFile; now: number }) {
               <dt className="text-2xs font-semibold uppercase tracking-wider text-ink-3">Publicado</dt>
               <dd className="text-ink-2" title={dateTime(updates.generatedAt)}>
                 {timeAgo(updates.generatedAt, new Date(now))}
-                {updates.medianGapHours !== undefined ? ` · ${everyText(updates.medianGapHours)} (mediana)` : ''}
+                {/* la mediana solo cubre lo registrado: con menos de 7 días de registro, se dice desde cuándo */}
+                {updates.medianGapHours !== undefined ? ` · ${everyText(updates.medianGapHours)} ${medianNoteText(cadenceCoverage(updates, now))}` : ''}
               </dd>
             </div>
             <div className="min-w-0">
@@ -311,6 +319,23 @@ const METRIC_NOTE: Record<MainMetric, string> = {
   brier: 'Error cuadrático de las tres probabilidades 1X2 (menos es mejor). Solo del modelo, en todos sus partidos.',
 };
 
+/**
+ * Alto mínimo del eje Y de los gráficos semanales (LineChart → minSpan), en unidades de cada métrica: del orden de un
+ * cambio semanal que importa. Una diferencia menor (0,0008 de RPS entre modelo y mercado) es ruido con muestras de una
+ * semana y no debe llenar todo el alto del gráfico como si fuera grande:
+ *  - acierto 1X2: 10 puntos (con ~200 partidos en una semana, el error típico de un porcentaje ronda los 3,5 puntos);
+ *  - RPS 1X2 (~0,19–0,23): 0,020 (modelo y mercado suelen diferir en milésimas; una semana con sorpresas sube 0,01–0,02);
+ *  - Brier 1X2 (suma de las tres probabilidades, ~0,55–0,62): 0,040;
+ *  - Brier de mercados de dos salidas (goles, ambos marcan, córners, tarjetas; ~0,22–0,25): 0,020.
+ * `yLimits`: la apertura nunca sale del rango posible de la métrica (porcentajes y errores no bajan de 0).
+ */
+const AXIS: Record<MainMetric | 'side', { minSpan: number; yLimits: [number, number] }> = {
+  acierto: { minSpan: 0.1, yLimits: [0, 1] },
+  rps: { minSpan: 0.02, yLimits: [0, 1] },
+  brier: { minSpan: 0.04, yLimits: [0, 2] },
+  side: { minSpan: 0.02, yLimits: [0, 1] },
+};
+
 export function WeeklyMainChart({ weeks, label }: { weeks: LearningWeek[]; label: string }) {
   const [metric, setMetric] = useState<MainMetric>('acierto');
   const series = useMemo(() => mainSeries(weeks, metric), [weeks, metric]);
@@ -329,6 +354,8 @@ export function WeeklyMainChart({ weeks, label }: { weeks: LearningWeek[]; label
         height={200}
         yFormat={fmt}
         xFormat={tip}
+        minSpan={AXIS[metric].minSpan}
+        yLimits={AXIS[metric].yLimits}
         ariaLabel={`${label}: ${METRIC_OPTIONS.find((o) => o.value === metric)!.label} semanal del modelo${metric === 'brier' ? '' : ' y del mercado'} (${plural(weeks.length, 'semana')})`}
       />
       <FaintNote show={anyFaint(series)} />
@@ -382,7 +409,7 @@ export function WeeklySideChart({ weeks, label }: { weeks: LearningWeek[]; label
       </p>
       {any ? (
         <>
-          <LineChart series={series} height={180} yFormat={(v) => num(v, 3)} xFormat={tip} refLines={[{ y: 0.25, label: '50/50' }]} ariaLabel={`${label}: Brier semanal de ${m === 'goles' ? 'más/menos 2,5 goles y ambos marcan' : 'córners y tarjetas'}`} />
+          <LineChart series={series} height={180} yFormat={(v) => num(v, 3)} xFormat={tip} minSpan={AXIS.side.minSpan} yLimits={AXIS.side.yLimits} refLines={[{ y: 0.25, label: '50/50' }]} ariaLabel={`${label}: Brier semanal de ${m === 'goles' ? 'más/menos 2,5 goles y ambos marcan' : 'córners y tarjetas'}`} />
           <FaintNote show={anyFaint(series)} />
         </>
       ) : (
@@ -477,7 +504,8 @@ export function LiveBlock({ live }: { live: LearningLive }) {
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <Stat label="Liquidados" value={int(t.n)} hint={pendingText(live)} />
-            <Stat label="Acierto 1X2" value={pct(t.accuracy, 1)} hint={t.market ? `mercado ${pct(t.market.accuracy, 1)} (${int(t.market.n)} p.)` : 'sin cuotas'} emphasis />
+            {/* la cifra: el modelo en todos sus partidos; la pista compara modelo y mercado en los MISMOS partidos con cuota */}
+            <Stat label="Acierto 1X2" value={pct(t.accuracy, 1)} hint={accuracyHint(t)} emphasis />
             <Stat label="RPS" value={num(t.rps, 3)} hint={t.market ? `mod. ${num(t.market.modelRps, 3)} · merc. ${num(t.market.rps, 3)}` : 'menos es mejor'} />
             <Stat label="Brier 1X2" value={num(t.brier, 3)} hint={live.since ? `desde el ${shortDate(live.since)}` : undefined} />
           </div>
@@ -498,7 +526,8 @@ export function LiveBlock({ live }: { live: LearningLive }) {
           <WeeksTable weeks={live.weeks} caption="Registro en vivo por semana (inicio de la semana, lunes)" />
         </div>
       </details>
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+      {/* 2/5 y 3/5 desde xl: las seis columnas de la tabla por versión caben sin scroll (a 1280 px, a partes iguales, no) */}
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] 2xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <Card>
           <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-display text-[17px] font-bold uppercase tracking-wide text-ink-1">Calibración en vivo</h3>
@@ -550,8 +579,21 @@ function VersionTable({ rows }: { rows: LearningLive['byVersion'] }) {
         </span>
       ),
     },
-    // días de calendario (UTC del inicio del partido): el mismo día en cualquier zona horaria
-    { key: 'd', header: 'Partidos', sortValue: (r) => r.from, className: 'whitespace-nowrap', cell: (r) => `${dayText(r.from)} – ${dayText(r.to)}` },
+    // días de calendario (UTC del inicio del partido): el mismo día en cualquier zona horaria. Un solo día, una fecha;
+    // si falta sitio, el tramo se parte tras el guion (nunca dentro de una fecha) antes que ensanchar la tabla
+    {
+      key: 'd',
+      header: 'Partidos',
+      sortValue: (r) => r.from,
+      cell: (r) =>
+        r.from === r.to ? (
+          <span className="whitespace-nowrap">{dayText(r.from)}</span>
+        ) : (
+          <>
+            <span className="whitespace-nowrap">{dayText(r.from)} –</span> <span className="whitespace-nowrap">{dayText(r.to)}</span>
+          </>
+        ),
+    },
     { key: 'n', header: 'N', numeric: true, sortValue: (r) => r.n, cell: (r) => int(r.n) },
     { key: 'acc', header: 'Acierto', numeric: true, sortValue: (r) => r.accuracy, cell: (r) => pct(r.accuracy, 1) },
     { key: 'rps', header: 'RPS', numeric: true, firstDir: 'asc', sortValue: (r) => r.rps, cell: (r) => num(r.rps, 3) },
@@ -765,7 +807,11 @@ export function RuleList({ rule }: { rule: string[] }) {
 // ---------------------------------------------------------------------------
 export function CadenceStrip({ updates, now }: { updates: LearningUpdates; now: number }) {
   const [ref, width] = useElementWidth<HTMLDivElement>(600);
+  // id del rayado del tramo «sin registro» (único por instancia; sin «:», que no vale en url(#…))
+  const hatchId = `sin-registro-${useId().replace(/[^A-Za-z0-9_-]/g, '')}`;
   const c = useMemo(() => cadence(updates.recentBuilds, now), [updates.recentBuilds, now]);
+  // qué cubre el registro de publicaciones (builds.json): con menos de 7 días, las cifras dicen desde cuándo cuentan
+  const cov = cadenceCoverage(updates, now);
   const W = Math.max(260, width);
   const H = 58;
   const m = { l: 6, r: 6 };
@@ -774,6 +820,8 @@ export function CadenceStrip({ updates, now }: { updates: LearningUpdates; now: 
   const span = end - start;
   const sx = (t: number) => m.l + ((t - start) / span) * (W - m.l - m.r);
   const bigGaps = c.gaps.filter((g) => g.hours > 3 && g.to >= start);
+  // antes del inicio del registro no se sabe si hubo publicaciones: se marca «sin registro», nunca como un tramo vacío
+  const unrecordedTo = Number.isFinite(cov.since) && cov.since > start ? Math.min(cov.since, end) : undefined;
   const days: number[] = [];
   const d = new Date(start);
   d.setHours(24, 0, 0, 0);
@@ -783,9 +831,18 @@ export function CadenceStrip({ updates, now }: { updates: LearningUpdates; now: 
   }
   // con poco ancho (móvil y 5-7 días) se etiqueta uno de cada k días; la última no se sale por la derecha
   const dayLabels = cadenceDayLabels(days, sx, W - m.r, (t) => shortDate(t));
-  const label = c.builds.length
-    ? `${plural(c.builds.length, 'publicación', 'publicaciones')} entre el ${dateTime(start)} y ahora${updates.medianGapHours !== undefined ? `; mediana ${everyText(updates.medianGapHours)}` : ''}${updates.maxGapHours !== undefined ? `; hueco máximo ${num(updates.maxGapHours, 1)} h` : ''}.`
-    : 'Sin publicaciones registradas.';
+  const median = updates.medianGapHours !== undefined ? `mediana ${everyText(updates.medianGapHours)}` : '';
+  const max = updates.maxGapHours !== undefined ? `hueco máximo ${num(updates.maxGapHours, 1)} h` : '';
+  const figures = [median, max].filter(Boolean).join('; ');
+  const pubs = (n: number) => plural(n, 'publicación', 'publicaciones');
+  const label = !c.builds.length
+    ? 'Sin publicaciones registradas.'
+    : unrecordedTo !== undefined
+      ? `Sin registro antes del ${dateTime(cov.since)}. Desde entonces, ${pubs(c.builds.length)} hasta ahora${figures ? `; ${figures}` : ''}.`
+      : cov.partialWindow
+        ? `${pubs(c.builds.length)} entre el ${dateTime(start)} y ahora${figures ? `; desde el inicio del registro (${dateTime(cov.since)}), ${figures}` : ''}.`
+        : `${pubs(c.builds.length)} entre el ${dateTime(start)} y ahora${figures ? `; ${figures}` : ''}.`;
+  const bandW = unrecordedTo !== undefined ? Math.max(0, sx(unrecordedTo) - sx(start)) : 0;
   return (
     <Card className="space-y-4">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -794,14 +851,30 @@ export function CadenceStrip({ updates, now }: { updates: LearningUpdates; now: 
         <Stat
           label="Ritmo (mediana)"
           value={updates.medianGapHours !== undefined ? `${num(updates.medianGapHours, 1)} h` : '—'}
-          hint="últimos 7 días"
+          hint={cadenceWindowText(cov)}
           emphasis={updates.medianGapHours !== undefined && updates.medianGapHours <= 1.5}
         />
-        <Stat label="Hueco máximo" value={updates.maxGapHours !== undefined ? `${num(updates.maxGapHours, 1)} h` : '—'} hint={`${plural(c.last24h, 'publicación', 'publicaciones')} en 24 h`} />
+        <Stat label="Hueco máximo" value={updates.maxGapHours !== undefined ? `${num(updates.maxGapHours, 1)} h` : '—'} hint={last24hText(c.last24h, cov)} />
       </div>
       {c.builds.length > 0 ? (
         <div ref={ref} className="w-full">
           <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label} className="block max-w-full">
+            {unrecordedTo !== undefined && (
+              <g data-unrecorded="">
+                <defs>
+                  <pattern id={hatchId} width={6} height={6} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                    <line x1={0} y1={0} x2={0} y2={6} stroke={token('ink-3')} strokeWidth={1.5} opacity={0.45} />
+                  </pattern>
+                </defs>
+                <rect x={sx(start)} y={8} width={bandW} height={24} fill={token('surface-2')} />
+                <rect x={sx(start)} y={8} width={bandW} height={24} fill={`url(#${hatchId})`} />
+                {bandW >= 84 && (
+                  <text x={sx(start) + bandW / 2} y={23} textAnchor="middle" className="fill-ink-2 text-[10px] font-semibold uppercase tracking-wide">
+                    sin registro
+                  </text>
+                )}
+              </g>
+            )}
             {bigGaps.map((g) => (
               <rect key={g.from} x={sx(Math.max(g.from, start))} y={8} width={Math.max(1, sx(g.to) - sx(Math.max(g.from, start)))} height={24} fill={token('warn')} opacity={0.14} />
             ))}
@@ -830,6 +903,15 @@ export function CadenceStrip({ updates, now }: { updates: LearningUpdates; now: 
               <span className="h-3 w-3 rounded-sm bg-warn/20" />
               Más de 3 h sin publicar
             </li>
+            {unrecordedTo !== undefined && (
+              <li className="inline-flex items-center gap-1.5">
+                <span
+                  className="h-3 w-3 rounded-sm border border-line-strong bg-surface-2"
+                  style={{ backgroundImage: `repeating-linear-gradient(45deg, ${token('ink-3', 0.45)} 0 1.5px, transparent 1.5px 4.5px)` }}
+                />
+                Sin registro ({beforeSinceText(cov)})
+              </li>
+            )}
             <li className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-ink-1" />
               Ahora
@@ -839,10 +921,7 @@ export function CadenceStrip({ updates, now }: { updates: LearningUpdates; now: 
       ) : (
         <p className="text-[12.5px] text-ink-3">Aún no hay publicaciones registradas: el ritmo aparecerá tras las próximas actualizaciones.</p>
       )}
-      <p className="text-[12px] leading-relaxed text-ink-3">
-        Cada publicación descarga resultados y cuotas, reajusta el modelo y vuelve a guardar las predicciones de los próximos partidos. Las tareas programadas pueden retrasarse; aquí
-        se ve el ritmo real, con su peor hueco.
-      </p>
+      <p className="text-[12px] leading-relaxed text-ink-3">{cadenceCaption(cov)}</p>
     </Card>
   );
 }
@@ -871,7 +950,7 @@ export function BacktestBlock({ backtest }: { backtest: LearningBacktest }) {
       {t && (
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Stat label="Partidos" value={int(t.n)} />
-          <Stat label="Acierto 1X2" value={pct(t.accuracy, 1)} hint={t.market ? `mercado ${pct(t.market.accuracy, 1)} (${int(t.market.n)} p.)` : undefined} />
+          <Stat label="Acierto 1X2" value={pct(t.accuracy, 1)} hint={accuracyHint(t)} />
           <Stat label="RPS" value={num(t.rps, 3)} hint={t.market ? `mod. ${num(t.market.modelRps, 3)} · merc. ${num(t.market.rps, 3)}` : undefined} />
           <Stat label="Brier 1X2" value={num(t.brier, 3)} />
         </div>

@@ -5,11 +5,14 @@ import type { MatchEventPublic, MatchFile, MatchSummary, TeamRef } from '../../.
 import { CompetitionBadge, ConfidenceMeter, FormChips, ProbBar1X2, StatusPill, TeamCrest, cx } from '../../components';
 import { useNow } from '../../lib/hooks';
 import { capitalize, longDate, num, pct, time, timeAgo, xg } from '../../lib/format';
+import { FRESH, provisionalScoreText, type LiveFreshness } from '../../lib/staleness';
 
 export interface MatchHeaderProps {
   file: MatchFile;
   /** partido con el marcador en vivo ya aplicado */
   match: MatchSummary;
+  /** frescura del «en vivo» (lib/staleness): envejecido → «Sin actualizar» y marcador provisional */
+  freshness?: LiveFreshness;
 }
 
 const GOAL_TYPES = new Set<MatchEventPublic['type']>(['goal', 'penalty', 'own-goal']);
@@ -66,20 +69,24 @@ function TeamBlock({ team, form, rank, side, events }: { team: TeamRef; form?: s
   );
 }
 
-/** Centro del marcador: hora y cuenta atrás (programado) o resultado con estado (en vivo / final). */
-function ScoreCenter({ match }: { match: MatchSummary }) {
+/**
+ * Centro del marcador: hora y cuenta atrás (programado) o resultado con estado (en vivo / final). Un «en vivo»
+ * envejecido muestra «Sin actualizar» y el marcador atenuado (la nota «Marcador provisional» va debajo, a todo el ancho).
+ */
+function ScoreCenter({ match, freshness = FRESH }: { match: MatchSummary; freshness?: LiveFreshness }) {
   const now = useNow(30_000);
   const s = match.score;
   const played = (match.status === 'live' || match.status === 'finished') && s;
   if (played) {
     const hasHt = typeof s.htHome === 'number' && typeof s.htAway === 'number';
     const hasPen = typeof s.penHome === 'number' && typeof s.penAway === 'number';
+    const provisional = match.status === 'live' && freshness.stale;
     return (
       <div className="flex flex-col items-center gap-1.5">
-        <StatusPill status={match.status} detail={match.statusDetail} />
+        <StatusPill status={match.status} detail={match.statusDetail} date={match.date} freshness={freshness} />
         <div
-          className={cx('flex items-center gap-2 font-display font-black leading-none text-ink-1 sm:gap-3', 'text-[52px] sm:text-[72px]')}
-          aria-label={`Marcador: ${match.home.name} ${s.home}, ${match.away.name} ${s.away}`}
+          className={cx('flex items-center gap-2 font-display font-black leading-none sm:gap-3', provisional ? 'text-ink-3' : 'text-ink-1', 'text-[52px] sm:text-[72px]')}
+          aria-label={`${provisional ? 'Marcador provisional' : 'Marcador'}: ${match.home.name} ${s.home}, ${match.away.name} ${s.away}`}
           role="img"
         >
           <span>{s.home}</span>
@@ -132,7 +139,7 @@ function Fact({ label, children, className }: { label: ReactNode; children: Reac
  * Cabecera tipo marcador de retransmisión: competición, jornada, fecha local, estadio, escudos,
  * forma, estado/marcador, barra 1X2 del modelo (con mercado), xG del modelo y confianza.
  */
-export function MatchHeader({ file, match }: MatchHeaderProps) {
+export function MatchHeader({ file, match, freshness }: MatchHeaderProps) {
   const model = file.model;
   const pred = match.prediction;
   const probs = model?.ensemble ?? pred?.p;
@@ -141,6 +148,7 @@ export function MatchHeader({ file, match }: MatchHeaderProps) {
   const lh = model?.lambdaHome ?? pred?.xgHome;
   const la = model?.lambdaAway ?? pred?.xgAway;
   const showEvents = match.status === 'live' || match.status === 'finished';
+  const provisional = match.status === 'live' && !!match.score && !!freshness?.stale;
   const homeRank = file.table?.homeRank ?? file.table?.rows.find((r) => r.team.id === match.home.id)?.rank;
   const awayRank = file.table?.awayRank ?? file.table?.rows.find((r) => r.team.id === match.away.id)?.rank;
 
@@ -185,9 +193,12 @@ export function MatchHeader({ file, match }: MatchHeaderProps) {
       {/* Marcador */}
       <div className="relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 py-5 sm:gap-6 sm:px-6 sm:py-7">
         <TeamBlock team={match.home} form={match.homeForm ?? file.form?.home?.formString} rank={homeRank} side="home" events={showEvents ? file.events : undefined} />
-        <ScoreCenter match={match} />
+        <ScoreCenter match={match} freshness={freshness} />
         <TeamBlock team={match.away} form={match.awayForm ?? file.form?.away?.formString} rank={awayRank} side="away" events={showEvents ? file.events : undefined} />
       </div>
+      {provisional && freshness && (
+        <p className="relative -mt-2 px-4 pb-4 text-center text-[12px] font-medium text-warn sm:-mt-3 sm:px-6">{provisionalScoreText(freshness)}</p>
+      )}
 
       {/* Probabilidades */}
       {probs && (

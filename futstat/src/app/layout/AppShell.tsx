@@ -180,7 +180,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <footer className="mt-12 flex flex-col gap-3 border-t border-line pt-5 text-[12px] text-ink-3 sm:flex-row sm:items-center sm:justify-between">
             <span className="min-w-0 [overflow-wrap:anywhere]">
               <span className="font-display text-[14px] font-extrabold uppercase tracking-wide text-ink-2">FutStat Lab</span> · Analítica y
-              predicción de fútbol · Datos de {meta?.dataSource ?? 'ESPN'}, actualizados a diario.
+              predicción de fútbol · Datos de {meta?.dataSource ?? 'ESPN'}, actualizados aproximadamente cada hora.
             </span>
             <Disclaimer compact />
           </footer>

@@ -100,7 +100,7 @@ function PerformanceTab({ bt }: { bt: BacktestSummary }) {
           />
         </div>
         <p className="max-w-4xl text-[13.5px] leading-relaxed text-ink-2">
-          En {plural(bt.matches, 'partido')} predichos sin mirar el futuro, el modelo reduce el error RPS de la referencia ingenua un{' '}
+          En {plural(bt.matches, 'partido predicho', 'partidos predichos')} sin mirar el futuro, el modelo reduce el error RPS de la referencia ingenua un{' '}
           <strong className="font-semibold text-ink-1">{pct(rpsSkill, 1)}</strong>
           {vsMarket ? (
             <>
@@ -216,7 +216,7 @@ function PerformanceTab({ bt }: { bt: BacktestSummary }) {
                     <p className="mt-2 text-[12px] leading-relaxed text-ink-2">
                       {ci[0] > 0
                         ? 'El intervalo queda por encima de 0, pero sigue siendo una muestra limitada y las cuotas reales pueden ser peores.'
-                        : `Con ${int(bt.roi.bets)} apuestas el intervalo incluye pérdidas: el resultado es compatible con no tener ventaja real. No es concluyente.`}
+                        : `Con ${plural(bt.roi.bets, 'apuesta')} el intervalo incluye pérdidas: el resultado es compatible con no tener ventaja real. No es concluyente.`}
                     </p>
                   </div>
                 )}
@@ -234,7 +234,7 @@ function PerformanceTab({ bt }: { bt: BacktestSummary }) {
                     <div>
                       <div className="mb-2 text-[13px] font-semibold text-ink-1">Más de 2,5 goles</div>
                       <div className="grid grid-cols-2 gap-2">
-                        <MiniStat label="Acierto" value={pct(bt.over25.accuracy)} hint={`${int(bt.over25.n)} partidos`} />
+                        <MiniStat label="Acierto" value={pct(bt.over25.accuracy)} hint={plural(bt.over25.n, 'partido')} />
                         <MiniStat label="Brier" value={num(bt.over25.brier, 3)} hint={<span className={deltaClass(0.25 - bt.over25.brier, 0.0005)}>{signedPct(1 - bt.over25.brier / 0.25, 1)} vs 50%</span>} />
                       </div>
                     </div>
@@ -243,7 +243,7 @@ function PerformanceTab({ bt }: { bt: BacktestSummary }) {
                     <div>
                       <div className="mb-2 text-[13px] font-semibold text-ink-1">Ambos marcan</div>
                       <div className="grid grid-cols-2 gap-2">
-                        <MiniStat label="Acierto" value={pct(bt.btts.accuracy)} hint={`${int(bt.btts.n)} partidos`} />
+                        <MiniStat label="Acierto" value={pct(bt.btts.accuracy)} hint={plural(bt.btts.n, 'partido')} />
                         <MiniStat label="Brier" value={num(bt.btts.brier, 3)} hint={<span className={deltaClass(0.25 - bt.btts.brier, 0.0005)}>{signedPct(1 - bt.btts.brier / 0.25, 1)} vs 50%</span>} />
                       </div>
                     </div>
@@ -419,7 +419,7 @@ function CompetitionsTab({ rows }: { rows: CompRow[] }) {
 function MethodologyTab({ data }: { data: ModelFile }) {
   return (
     <div className="space-y-10">
-      <Section id="como" eyebrow="Paso a paso" title="Cómo funciona el modelo" icon={<BookOpen />} description="Del dato bruto a la probabilidad publicada. Todo el proceso se ejecuta automáticamente cada día.">
+      <Section id="como" eyebrow="Paso a paso" title="Cómo funciona el modelo" icon={<BookOpen />} description="Del dato bruto a la probabilidad publicada. Todo el proceso se ejecuta automáticamente en cada actualización (aproximadamente cada hora).">
         {data.sections?.length ? <MethodologySteps sections={data.sections} /> : <EmptyState compact icon={<BookOpen />} title="Metodología no publicada" />}
       </Section>
       <Section id="limitaciones" eyebrow="Transparencia" title="Limitaciones" icon={<CircleAlert />} description="Lo que el modelo no sabe. Tenlo en cuenta antes de usar cualquier probabilidad.">
@@ -468,13 +468,13 @@ export default function ModelPage() {
       <PageHeader
         eyebrow="Metodología y transparencia"
         title="Modelo"
-        description="Cómo calculamos las probabilidades, con qué datos y cómo de bien han funcionado. Todas las métricas salen de un backtest walk-forward que se recalcula a diario."
+        description="Cómo calculamos las probabilidades, con qué datos y cómo de bien han funcionado. Todas las métricas salen de un backtest walk-forward que se recalcula en cada actualización (aproximadamente cada hora)."
       >
         <div className="mb-4 flex flex-wrap gap-x-6 gap-y-1.5 text-[12.5px] text-ink-2">
           {hasBacktest && (
             <>
               <span>
-                <strong className="num font-semibold text-ink-1">{int(bt.matches)}</strong> partidos evaluados
+                <strong className="num font-semibold text-ink-1">{int(bt.matches)}</strong> {bt.matches === 1 ? 'partido evaluado' : 'partidos evaluados'}
               </span>
               <span>
                 Del <span className="text-ink-1">{shortDate(bt.from)}</span> al <span className="text-ink-1">{shortDate(bt.to)}</span>
@@ -517,7 +517,7 @@ export default function ModelPage() {
       </TabPanel>
 
       <p className={cx('text-[12px] text-ink-3')}>
-        Datos: {hasBacktest ? `${int(bt.matches)} partidos` : 'sin backtest'} · actualizado el {shortDate(data.generatedAt)}. Las métricas pasadas no garantizan resultados futuros.
+        Datos: {hasBacktest ? plural(bt.matches, 'partido') : 'sin backtest'} · actualizado el {shortDate(data.generatedAt)}. Las métricas pasadas no garantizan resultados futuros.
       </p>
       <Disclaimer compact />
     </div>

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { CalendarClock, ChevronRight, History, Lightbulb, ListOrdered, Radio, TrendingUp } from 'lucide-react';
+import { CalendarClock, ChevronRight, CircleAlert, History, Lightbulb, ListOrdered, Radio, TrendingUp } from 'lucide-react';
 import type { CompetitionFile, MatchSummary } from '../../../../types/data';
 import { Card, EmptyState, MatchCard, Section } from '../../../components';
 import type { LiveScore } from '../../../lib/live';
@@ -9,7 +9,10 @@ import { HotPlayersList, ResultsCard } from '../shared';
 
 export interface OverviewTabProps {
   data: CompetitionFile;
+  /** partidos realmente en vivo («En juego») */
   live: MatchSummary[];
+  /** «en vivo» envejecidos (lib/staleness): se muestran aparte, «Sin actualizar» */
+  stale?: MatchSummary[];
   liveScores: Record<string, LiveScore>;
   goTo: (tab: 'partidos' | 'clasificacion' | 'jugadores') => void;
 }
@@ -29,8 +32,15 @@ export function noUpcomingText(data: CompetitionFile): string {
   return next ? `No hay partidos en los próximos 14 días. Próximo partido: ${next}.` : 'No hay partidos programados en los próximos 14 días.';
 }
 
+/** Descripción de la sección «Sin actualizar» (partidos que los datos dan en vivo pero empezaron hace más de 3 h). */
+export function staleLiveDescription(n: number): string {
+  return n === 1
+    ? 'Figuraba en juego en el último dato, pero empezó hace más de 3 horas: su marcador es provisional hasta la próxima actualización.'
+    : 'Figuraban en juego en el último dato, pero empezaron hace más de 3 horas: sus marcadores son provisionales hasta la próxima actualización.';
+}
+
 /** Pestaña Resumen: en juego, próximos destacados, claves, mini clasificación, resultados y jugadores en forma. */
-export function OverviewTab({ data, live, liveScores, goTo }: OverviewTabProps) {
+export function OverviewTab({ data, live, stale = [], liveScores, goTo }: OverviewTabProps) {
   const featured = useMemo(
     () =>
       [...data.upcoming]
@@ -48,6 +58,16 @@ export function OverviewTab({ data, live, liveScores, goTo }: OverviewTabProps) 
         <Section id="comp-live" eyebrow="Ahora mismo" title="En juego" icon={<Radio />}>
           <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
             {live.map((m, i) => (
+              <MatchCard key={m.id} match={m} live={liveScores[m.id]} hideCompetition delay={i * 40} />
+            ))}
+          </div>
+        </Section>
+      )}
+
+      {stale.length > 0 && (
+        <Section id="comp-stale" eyebrow="Último dato" title="Sin actualizar" icon={<CircleAlert />} description={staleLiveDescription(stale.length)}>
+          <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
+            {stale.map((m, i) => (
               <MatchCard key={m.id} match={m} live={liveScores[m.id]} hideCompetition delay={i * 40} />
             ))}
           </div>

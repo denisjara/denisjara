@@ -682,6 +682,39 @@ describe('learning.json', () => {
     expect(broken((x) => (x.tuning.rounds[2].tested.find((t) => t.paramId === MOCK_REMOVED_PARAM)!.label = 'Otra'))).toMatch(/etiqueta/);
     expect(broken((x) => x.tuning.params.pop())).toMatch(/registro de parámetros/);
     expect(broken((x) => (x.updates.maxGapHours = 1e308))).toMatch(/maxGapHours/);
+    // inicio del registro de builds: obligatorio, fecha válida, nunca posterior a un build publicado ni a generatedAt
+    expect(broken((x) => delete (x.updates as Partial<LearningFile['updates']>).recordedSince)).toMatch(/recordedSince/);
+    expect(broken((x) => (x.updates.recordedSince = 'ayer'))).toMatch(/recordedSince/);
+    expect(broken((x) => (x.updates.recordedSince = x.updates.recentBuilds[1]))).toMatch(/recordedSince: posterior a un build/);
+    expect(broken((x) => {
+      x.updates.recentBuilds = [];
+      x.updates.recordedSince = new Date(Date.parse(x.generatedAt) + 60_000).toISOString();
+    })).toMatch(/recordedSince: posterior a generatedAt/);
+    // anterior al build más antiguo publicado (registro de más de 48 builds): válido
+    expect(broken((x) => (x.updates.recordedSince = '2026-11-01T00:00:00Z'))).toBe('');
+  });
+
+  it('updates.recordedSince: el build más antiguo del registro (este build si está vacío)', () => {
+    const gen = '2026-12-03T12:00:00Z';
+    const u = updatesOf(['2026-12-03T10:00:00Z', '2026-12-03T11:00:00Z'], gen, undefined, NOW);
+    expect(u.recordedSince).toBe('2026-12-03T10:00:00.000Z');
+    // con más de 48 builds, recentBuilds se recorta pero el registro sigue empezando en el más antiguo
+    const many = Array.from({ length: 60 }, (_, i) => new Date(NOW.getTime() - (i + 1) * H).toISOString());
+    const um = updatesOf(many, gen, undefined, NOW);
+    expect(um.recentBuilds).toHaveLength(48);
+    expect(um.recordedSince).toBe(many[59]);
+    expect(Date.parse(um.recordedSince)).toBeLessThan(Date.parse(um.recentBuilds[47]));
+    // registro vacío: empieza con este build
+    expect(updatesOf([], gen, undefined, NOW).recordedSince).toBe('2026-12-03T12:00:00.000Z');
+    // builds futuros (posteriores a now) no cuentan; basura tampoco
+    expect(updatesOf(['nunca', new Date(NOW.getTime() + DAY).toISOString()], gen, undefined, NOW).recordedSince).toBe('2026-12-03T12:00:00.000Z');
+    for (const f of [buildLearningFile({ now: NOW, generatedAt: gen, records: [], backtest: [], tuning: { params: null, log: [] }, active: {}, builds: many }), mockLearningFile(NOW), mockLearningFile(NOW, { buildDays: 0.5 }), mockLearningFile(NOW, { empty: true })]) {
+      expect(validateLearningFile(f)).toEqual([]);
+    }
+    // el mock por defecto cubre los 7 días de la cadencia; con buildDays, menos
+    expect(Date.parse(mockLearningFile(NOW).updates.recordedSince)).toBeLessThanOrEqual(NOW.getTime() - 7 * DAY);
+    expect(Date.parse(mockLearningFile(NOW, { buildDays: 0.5 }).updates.recordedSince)).toBeGreaterThan(NOW.getTime() - DAY);
+    expect(mockLearningFile(NOW, { empty: true }).updates.recordedSince).toBe(NOW.toISOString());
   });
 
   it('rondas del tuning-log: los NaN guardados como null se omiten y las adopciones se recalculan', () => {
@@ -838,6 +871,8 @@ describe('build real sobre el mundo sintético', () => {
     const learning = JSON.parse(fs.readFileSync(path.join(outDir, 'learning.json'), 'utf8')) as LearningFile;
     expect(learning.live).toMatchObject({ records: 3, settled: 1, pending: 2, voided: 0 });
     expect(learning.updates.recentBuilds).toEqual([later.toISOString(), BUILD_NOW.toISOString()]);
+    // el registro de builds empezó con el primer build: la página no puede hablar de «los últimos 7 días»
+    expect(learning.updates.recordedSince).toBe(BUILD_NOW.toISOString());
     const home = JSON.parse(fs.readFileSync(path.join(outDir, 'home.json'), 'utf8'));
     expect(home.learning).toMatchObject({ settled: 1 });
     expect(validateLearningFile(learning)).toEqual([]);

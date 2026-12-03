@@ -98,12 +98,12 @@ export default function PlayersPage() {
   return (
     <div className="space-y-10">
       <PageHeader
-        eyebrow="Estado de forma · análisis diario"
+        eyebrow="Estado de forma · actualizado aprox. cada hora"
         title="Jugadores"
         description={
           players.length
-            ? `Ranking de forma de ${int(players.length)} jugadores de ${plural(nComps, 'competición', 'competiciones')}: nota por partido, goles, asistencias, tiros, tarjetas y faltas, en totales o por 90 minutos.`
-            : 'Ranking diario de forma: nota por partido, goles, asistencias, tiros, tarjetas y faltas, en totales o por 90 minutos.'
+            ? `Ranking de forma de ${plural(players.length, 'jugador', 'jugadores')} de ${plural(nComps, 'competición', 'competiciones')}: nota por partido, goles, asistencias, tiros, tarjetas y faltas, en totales o por 90 minutos.`
+            : 'Ranking de forma: nota por partido, goles, asistencias, tiros, tarjetas y faltas, en totales o por 90 minutos.'
         }
       >
         {players.length > 0 && (
@@ -139,7 +139,7 @@ export default function PlayersPage() {
       </PageHeader>
 
       {players.length === 0 ? (
-        <EmptyState icon={<Users />} title="Sin datos de jugadores" description="Las estadísticas individuales se publican cuando hay fichas de partido disponibles. Vuelve tras la próxima actualización diaria." />
+        <EmptyState icon={<Users />} title="Sin datos de jugadores" description="Las estadísticas individuales se publican cuando hay fichas de partido disponibles. Vuelve tras la próxima actualización (aproximadamente cada hora)." />
       ) : (
         <>
           <Section

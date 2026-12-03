@@ -1,7 +1,7 @@
 import { useMemo, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { useElementWidth } from '../lib/hooks';
 import { dayMonth, num, shortDate } from '../lib/format';
-import { niceTicks } from '../lib/ticks';
+import { MAX_TICKS, niceTicks } from '../lib/ticks';
 import { cx } from './Card';
 
 export interface LinePoint {
@@ -31,6 +31,14 @@ export interface LineChartProps {
   /** formato del eje X (por defecto fecha corta si x es fecha) */
   xFormat?: (x: number) => string;
   yDomain?: [number, number];
+  /**
+   * alto mínimo del eje Y automático, en unidades de los datos: si los datos (y las líneas de referencia) ocupan menos,
+   * el eje se abre alrededor de su centro. Así una diferencia por debajo de lo que importa (0,0008 de RPS) no llena todo
+   * el alto del gráfico como si fuera grande. Sin efecto con `yDomain`.
+   */
+  minSpan?: number;
+  /** límites que la apertura por `minSpan` no cruza (p. ej. [0, 1] para probabilidades y errores acotados) */
+  yLimits?: [number, number];
   /** líneas de referencia horizontales (media de liga, 50%...) */
   refLines?: { y: number; label: string }[];
   /** relleno suave bajo la línea (solo con una serie) */
@@ -102,11 +110,93 @@ function timeTickLabel(t: number, step: TimeStep, multiYear: boolean): string {
 /** Ancho aproximado (px) de una etiqueta del eje a 10,5 px. */
 const labelWidth = (s: string) => s.length * 6.2 + 6;
 
+// ---------------------------------------------------------------------------
+// Eje Y: marcas que el formato puede distinguir
+// ---------------------------------------------------------------------------
+/** Siguiente paso «redondo» (1, 2, 5 × 10^n) estrictamente mayor que `step`. */
+function nextNiceStep(step: number): number {
+  const mag = 10 ** Math.floor(Math.log10(step));
+  const norm = Math.round((step / mag) * 1e6) / 1e6;
+  return (norm < 2 ? 2 : norm < 5 ? 5 : 10) * mag;
+}
+
+/** Etiqueta sin el signo de un cero negativo («-0,000» → «0,000»): t ± ε alrededor de 0 no es un cambio de etiqueta. */
+const unsignedZero = (s: string) => s.replace(/^[-−](?=[^1-9]*$)/, '');
+
+/**
+ * ¿Marcas legibles con este formato? Dos marcas contiguas nunca con la misma etiqueta y cada marca en un valor que el
+ * formato representa tal cual: su etiqueta no cambia al moverla un poco (una marca justo en el límite de redondeo, como
+ * 0,2805 con 3 decimales, se leería «0,281» o «0,280» según el lado).
+ */
+function readableTicks(ticks: readonly number[], fmt: (v: number) => string): boolean {
+  const step = ticks.length >= 2 ? Math.abs(ticks[1] - ticks[0]) : Math.abs(ticks[0] ?? 0) || 1;
+  const eps = step * 1e-3;
+  const labels = ticks.map(fmt);
+  for (let i = 0; i < ticks.length; i++) {
+    if (i > 0 && labels[i] === labels[i - 1]) return false;
+    const l = unsignedZero(labels[i]);
+    if (unsignedZero(fmt(ticks[i] - eps)) !== l || unsignedZero(fmt(ticks[i] + eps)) !== l) return false;
+  }
+  return true;
+}
+
+/**
+ * Marcas del eje Y para el formato `fmt` (genérico: cualquier formato de etiqueta). Primero las de niceTicks; si con ese
+ * paso el formato repetiría etiquetas («0,281 · 0,281 · 0,281» con 3 decimales y paso 0,0002) o las pondría en valores
+ * que no puede escribir, se sube a pasos redondos mayores hasta que se distingan. Si en el tramo caben menos de dos marcas
+ * de ese paso y el dominio no es fijo, el dominio se amplía a las marcas vecinas (el gráfico gana un poco de aire). Como
+ * último recurso se quitan las etiquetas repetidas: nunca hay dos marcas contiguas con la misma etiqueta.
+ */
+export function yAxisTicks(lo: number, hi: number, fmt: (v: number) => string, opts: { count?: number; fixedDomain?: boolean } = {}): { ticks: number[]; lo: number; hi: number } {
+  const base = niceTicks(lo, hi, opts.count ?? 4);
+  if (base.length < 2 || readableTicks(base, fmt)) return { ticks: base, lo, hi };
+  let step = Math.abs(base[1] - base[0]);
+  for (let i = 0; i < 20 && Number.isFinite(step) && step > 0; i++) {
+    step = nextNiceStep(step);
+    const tol = step * 1e-6;
+    const a = Math.ceil((lo - tol) / step);
+    const b = Math.floor((hi + tol) / step);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b - a > MAX_TICKS) break;
+    const at = (k: number) => Number((k * step).toFixed(10));
+    let ticks: number[] = [];
+    for (let k = a; k <= b; k++) ticks.push(at(k));
+    if (ticks.length < 2) {
+      if (opts.fixedDomain) continue;
+      // una marca dentro: se añade la vecina del lado con más datos; ninguna (a = b + 1): las dos que rodean el tramo
+      ticks = ticks.length === 1 ? (ticks[0] - lo > hi - ticks[0] ? [at(a - 1), ticks[0]] : [ticks[0], at(a + 1)]) : [at(b), at(a)];
+    }
+    if (readableTicks(ticks, fmt)) return { ticks, lo: Math.min(lo, ticks[0]), hi: Math.max(hi, ticks[ticks.length - 1]) };
+  }
+  const out: number[] = [];
+  for (const t of base) if (!out.length || fmt(out[out.length - 1]) !== fmt(t)) out.push(t);
+  return { ticks: out, lo, hi };
+}
+
+/**
+ * Dominio Y con un alto mínimo `minSpan` (abierto alrededor del centro) sin cruzar `limits`. Si los límites dejan menos
+ * hueco que `minSpan`, el dominio es el de los límites.
+ */
+export function withMinSpan(lo: number, hi: number, minSpan: number | undefined, limits?: [number, number]): [number, number] {
+  if (!(typeof minSpan === 'number' && Number.isFinite(minSpan) && minSpan > 0) || hi - lo >= minSpan) return [lo, hi];
+  const mid = (lo + hi) / 2;
+  let a = mid - minSpan / 2;
+  let b = mid + minSpan / 2;
+  if (limits) {
+    const [l0, l1] = limits;
+    if (a < l0) [a, b] = [l0, b + (l0 - a)];
+    if (b > l1) [a, b] = [a - (b - l1), l1];
+    a = Math.max(a, l0);
+    b = Math.min(b, l1);
+    if (!(b > a)) return [lo, hi];
+  }
+  return [Math.min(a, lo), Math.max(b, hi)];
+}
+
 /**
  * Gráfico de líneas SVG propio: líneas de 2px, rejilla hairline, cruz que se ajusta al X más
  * cercano y tooltip con todas las series. Teclado: ←/→ recorre los puntos. Leyenda si ≥2 series.
  */
-export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xFormat, yDomain, refLines, area, ariaLabel, className }: LineChartProps) {
+export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xFormat, yDomain, minSpan, yLimits, refLines, area, ariaLabel, className }: LineChartProps) {
   const [ref, width] = useElementWidth<HTMLDivElement>(560);
   const [hover, setHover] = useState<number | null>(null);
 
@@ -142,10 +232,15 @@ export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xF
     const padY = flat ? Math.abs(yhi) * 0.05 || 1 : span * 0.12;
     ylo -= padY;
     yhi += padY;
+    [ylo, yhi] = withMinSpan(ylo, yhi, minSpan, yLimits);
   }
   // Valores desbordados (±1e308…) no se pueden escalar: mejor un aviso que un SVG con coordenadas NaN.
   if (!Number.isFinite(ylo) || !Number.isFinite(yhi) || !(yhi > ylo)) return <div className={cx('text-[12px] text-ink-3', className)}>Sin datos suficientes</div>;
-  const ticks = niceTicks(ylo, yhi, 4);
+  // marcas que el formato distingue (nunca «0,281 · 0,281 · 0,281»); pueden ampliar un poco el dominio automático
+  const axis = yAxisTicks(ylo, yhi, yFormat, { fixedDomain: !!yDomain });
+  const ticks = axis.ticks;
+  ylo = axis.lo;
+  yhi = axis.hi;
   const yLabelW = Math.max(28, ...ticks.map((t) => yFormat(t).length * 7 + 8));
   const m = { l: yLabelW, r: 12, t: 8, b: 24 };
   const W = Math.max(200, width);

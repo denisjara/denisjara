@@ -44,8 +44,14 @@ export function ThemeToggle({ className }: { className?: string }) {
 }
 
 /**
+ * Horas a partir de las que el indicador pasa a ámbar («Datos de hace…»). La web se publica aproximadamente cada hora,
+ * así que con más de 3 h algo ha fallado (o es la versión portátil abierta sin conexión) y no se presenta como al día.
+ */
+export const DATA_FRESH_HOURS = 3;
+
+/**
  * Indicador de última actualización de datos: la última descarga correcta de ESPN (meta.dataUpdatedAt) y, en datos
- * antiguos sin ese campo, la hora del build (meta.generatedAt). Verde < 30 h; ámbar si los datos son más viejos.
+ * antiguos sin ese campo, la hora del build (meta.generatedAt). Verde < DATA_FRESH_HOURS; ámbar si son más viejos.
  */
 export function UpdatedIndicator({ className, compact }: { className?: string; compact?: boolean }) {
   const { data, error } = useMeta();
@@ -60,7 +66,7 @@ export function UpdatedIndicator({ className, compact }: { className?: string; c
   if (!data) return <span className={cx('skeleton h-4 w-32', className)} aria-hidden="true" />;
   const at = data.dataUpdatedAt ?? data.generatedAt;
   const h = hoursSince(at, now);
-  const fresh = h < 30;
+  const fresh = h < DATA_FRESH_HOURS;
   return (
     <span
       className={cx('inline-flex items-center gap-2 text-[12px] text-ink-2', className)}

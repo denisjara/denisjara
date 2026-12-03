@@ -6,17 +6,21 @@ import { capitalize, dayKey, ev as fmtEv, longDate, num, odds as fmtOdds, pct, r
 import type { LiveScore } from '../../lib/live';
 import { pickMarketLabel, pickSelection } from '../../lib/picks';
 import { applyLive } from '../../lib/live';
+import { staleLiveTitle } from '../../lib/staleness';
+import { useLiveFreshness } from '../../lib/useLiveFreshness';
 
 const SIDES = ['home', 'draw', 'away'] as const;
 
-function TeamLine({ team, score, showScore, winner }: { team: TeamRef; score?: number; showScore: boolean; winner: boolean }) {
+function TeamLine({ team, score, showScore, winner, provisional }: { team: TeamRef; score?: number; showScore: boolean; winner: boolean; provisional?: boolean }) {
   return (
     <span className="flex min-w-0 items-center gap-2">
       <TeamCrest team={team} size={20} />
       <span className={cx('min-w-0 flex-1 truncate text-[14px]', winner ? 'font-bold text-ink-1' : 'font-medium text-ink-1')} title={team.name}>
         {team.name}
       </span>
-      {showScore && <span className={cx('num w-5 shrink-0 text-right text-[15px] font-semibold', winner ? 'text-ink-1' : 'text-ink-2')}>{score ?? 0}</span>}
+      {showScore && (
+        <span className={cx('num w-5 shrink-0 text-right text-[15px] font-semibold', provisional ? 'text-ink-3' : winner ? 'text-ink-1' : 'text-ink-2')}>{score ?? 0}</span>
+      )}
     </span>
   );
 }
@@ -98,9 +102,12 @@ export interface MatchPredictionRowProps {
  * Fila de partido con la predicción completa compacta: 1X2 modelo vs mercado, xG, +2,5, ambos marcan,
  * córners y tarjetas esperados y pick de valor. Enlaza al análisis del partido.
  * Una línea a ≥1400px; dos líneas en tablet; apilada en móvil.
+ * Un «en vivo» envejecido (lib/staleness) sale «Sin actualizar», sin fondo de directo y con el marcador provisional.
  */
 export function MatchPredictionRow({ match: base, live, showDate }: MatchPredictionRowProps) {
   const m = applyLive(base, live);
+  const fresh = useLiveFreshness(m, live);
+  const provisional = m.status === 'live' && fresh.stale;
   const pr = m.prediction;
   const showScore = (m.status === 'live' || m.status === 'finished') && !!m.score;
   const hw = showScore && m.score!.home > m.score!.away;
@@ -108,22 +115,23 @@ export function MatchPredictionRow({ match: base, live, showDate }: MatchPredict
   return (
     <Link
       to={matchHref(m)}
-      className={cx('group block px-3 py-3 transition-colors hover:bg-surface-2 sm:px-4', m.status === 'live' && 'bg-live/[0.04]')}
-      aria-label={`${m.home.name} contra ${m.away.name}${showScore ? `, ${m.score!.home}-${m.score!.away}` : `, ${relativeDay(m.date)} a las ${time(m.date)}`}: ver análisis`}
+      className={cx('group block px-3 py-3 transition-colors hover:bg-surface-2 sm:px-4', m.status === 'live' && !provisional && 'bg-live/[0.04]')}
+      aria-label={`${m.home.name} contra ${m.away.name}${showScore ? `, ${m.score!.home}-${m.score!.away}` : `, ${relativeDay(m.date)} a las ${time(m.date)}`}${provisional ? `. ${staleLiveTitle(fresh)}` : ''}: ver análisis`}
+      title={provisional ? staleLiveTitle(fresh) : undefined}
     >
       <div className="grid grid-cols-[48px_minmax(0,1fr)] items-center gap-x-3 gap-y-3 md:grid-cols-[56px_minmax(0,1fr)_232px] min-[1400px]:grid-cols-[56px_minmax(150px,1fr)_220px_auto]">
         <span className="flex flex-col items-start gap-0.5 self-start pt-0.5 md:self-center md:pt-0">
           {m.status === 'scheduled' ? (
             <span className="num text-[13px] font-semibold text-ink-1">{time(m.date)}</span>
           ) : (
-            <StatusPill status={m.status} detail={m.statusDetail} date={m.date} />
+            <StatusPill status={m.status} detail={m.statusDetail} date={m.date} freshness={fresh} />
           )}
           {showDate && <span className="text-2xs capitalize text-ink-3">{shortDate(m.date)}</span>}
         </span>
 
         <span className="flex min-w-0 flex-col gap-1.5">
-          <TeamLine team={m.home} score={m.score?.home} showScore={showScore} winner={hw} />
-          <TeamLine team={m.away} score={m.score?.away} showScore={showScore} winner={aw} />
+          <TeamLine team={m.home} score={m.score?.home} showScore={showScore} winner={hw} provisional={provisional} />
+          <TeamLine team={m.away} score={m.score?.away} showScore={showScore} winner={aw} provisional={provisional} />
         </span>
 
         {pr ? (

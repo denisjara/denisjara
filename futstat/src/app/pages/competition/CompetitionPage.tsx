@@ -3,10 +3,11 @@ import { Link, useParams } from 'react-router-dom';
 import { BarChart3, CalendarDays, Dices, FlaskConical, Gauge, LayoutDashboard, ListOrdered, Trophy, Users } from 'lucide-react';
 import type { CompetitionFile, MatchSummary } from '../../../types/data';
 import { CompetitionHeader, Disclaimer, cx, EmptyState, ErrorState, PageSkeleton, ProbBar1X2, SafeBlock, TabPanel, Tabs, useUrlTab, type TabItem } from '../../components';
-import { DataError, useCompetition, useCompetitionMeta } from '../../lib/data';
+import { DataError, useCompetition, useCompetitionMeta, useMeta } from '../../lib/data';
 import { useLiveScores, withLive } from '../../lib/live';
 import { num, pct, PICK_LABEL, plural, timeAgo } from '../../lib/format';
 import { nextMatchLabel } from '../../lib/competitions';
+import { isStaleLive, lastDataAt, useClock } from '../../lib/staleness';
 import { SIDE_COLOR } from '../../lib/colors';
 import { OverviewTab } from './tabs/OverviewTab';
 import { MatchesTab } from './tabs/MatchesTab';
@@ -114,12 +115,20 @@ export default function CompetitionPage() {
   // Marcadores en vivo (ESPN) sobre los partidos de hoy de la competición
   const candidates = useMemo<MatchSummary[]>(() => (data ? [...data.live, ...data.upcoming] : []), [data]);
   const scores = useLiveScores(candidates);
-  const live = useMemo(() => {
-    if (!data) return [];
+  // «En juego» solo con los realmente en vivo: un «en vivo» envejecido (saque hace > 3 h sin dato reciente: versión
+  // portátil sin conexión, web abierta sin recargar) va aparte, «Sin actualizar» (misma regla que las filas, lib/staleness)
+  const { data: siteMeta } = useMeta();
+  const anyLive = candidates.some((m) => m.status === 'live') || Object.values(scores).some((s) => s.status === 'live');
+  const now = useClock(anyLive);
+  const { live, staleLive } = useMemo(() => {
+    if (!data) return { live: [], staleLive: [] };
     const merged = withLive(candidates, scores);
     const seen = new Set<string>();
-    return merged.filter((m) => m.status === 'live' && !seen.has(m.id) && seen.add(m.id));
-  }, [data, candidates, scores]);
+    const all = merged.filter((m) => m.status === 'live' && !seen.has(m.id) && seen.add(m.id));
+    const fallback = data.meta.dataUpdatedAt ?? data.generatedAt;
+    const stale = (m: MatchSummary) => isStaleLive(m, now, lastDataAt({ live: scores[m.id], compId: m.compId, meta: siteMeta, fallback }));
+    return { live: all.filter((m) => !stale(m)), staleLive: all.filter(stale) };
+  }, [data, candidates, scores, now, siteMeta]);
 
   const pageTitle = data?.meta.name;
   useEffect(() => {
@@ -140,7 +149,7 @@ export default function CompetitionPage() {
           <EmptyState
           icon={<Trophy />}
           title="Competición no disponible"
-          description="No tenemos datos publicados para esta competición. Los datos se actualizan cada día."
+          description="No tenemos datos publicados para esta competición. Los datos se actualizan aproximadamente cada hora."
           action={
             <Link to="/" className="btn">
               Volver al inicio
@@ -196,10 +205,10 @@ export default function CompetitionPage() {
       </SafeBlock>
 
       <TabPanel idBase="comp" id="resumen" active={tab}>
-        <OverviewTab data={data} live={live} liveScores={scores} goTo={goTo} />
+        <OverviewTab data={data} live={live} stale={staleLive} liveScores={scores} goTo={goTo} />
       </TabPanel>
       <TabPanel idBase="comp" id="partidos" active={tab}>
-        <MatchesTab data={data} live={live} liveScores={scores} />
+        <MatchesTab data={data} live={live} stale={staleLive} liveScores={scores} />
       </TabPanel>
       <TabPanel idBase="comp" id="clasificacion" active={tab}>
         <StandingsTab data={data} />

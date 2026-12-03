@@ -237,13 +237,21 @@ export function tuningOf(state: TuningState, active: Readonly<Record<string, num
   return out;
 }
 
-/** Cadencia de las actualizaciones a partir de los builds registrados (+ este). */
+/**
+ * Cadencia de las actualizaciones a partir de los builds registrados (+ este). `recordedSince` = el build más antiguo
+ * que conserva el registro (builds.json, este incluido; con el registro vacío, este build): antes de esa hora no se sabe
+ * nada, así que la página no puede hablar de «los últimos 7 días» si el registro es más corto.
+ */
 export function updatesOf(builds: readonly string[], generatedAt: string, dataUpdatedAt: string | undefined, now: Date): LearningUpdates {
   const times = [...new Set([...builds, generatedAt])]
     .map((b) => Date.parse(b))
     .filter((t) => Number.isFinite(t) && t <= now.getTime() + 60_000)
     .sort((a, b) => b - a);
-  const out: LearningUpdates = { generatedAt, recentBuilds: times.slice(0, LEARNING_BUILDS).map((t) => new Date(t).toISOString()) };
+  const oldest = times[times.length - 1];
+  const gen = Date.parse(generatedAt);
+  // nunca posterior a generatedAt ni a ningún build publicado (el validador lo exige)
+  const recordedSince = oldest !== undefined && !(Number.isFinite(gen) && gen < oldest) ? new Date(oldest).toISOString() : generatedAt;
+  const out: LearningUpdates = { generatedAt, recentBuilds: times.slice(0, LEARNING_BUILDS).map((t) => new Date(t).toISOString()), recordedSince };
   if (dataUpdatedAt) out.dataUpdatedAt = dataUpdatedAt;
   // huecos solo dentro de los últimos 7 días: nunca más de LEARNING_MAX_GAP_HOURS (168 h), el tope del contrato
   const week = times.filter((t) => t >= now.getTime() - 7 * DAY_MS);

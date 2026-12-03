@@ -208,17 +208,17 @@ export default function ValuePage() {
   return (
     <div className="space-y-8">
       <PageHeader
-        eyebrow="Valor esperado · actualizado a diario"
+        eyebrow="Valor esperado · actualizado aprox. cada hora"
         title="Apuestas de valor"
         description={`Selecciones en las que la probabilidad del modelo supera la implícita en la cuota con un valor esperado de al menos ${pct(baseMinEv)}. Stake orientativo con Kelly ${kellyFraction === 0.25 ? '¼' : pct(kellyFraction)} (máximo ${pct(settings.kellyCap)} de la banca por pick).`}
       >
         <div className="flex flex-wrap gap-x-6 gap-y-2 text-[12.5px] text-ink-2">
           <span>
-            <strong className="num font-semibold text-ink-1">{int(bets.length)}</strong> picks publicados
+            <strong className="num font-semibold text-ink-1">{int(bets.length)}</strong> {bets.length === 1 ? 'pick publicado' : 'picks publicados'}
           </span>
           {startedCount > 0 && (
             <span>
-              <strong className="num font-semibold text-ink-1">{int(startedCount)}</strong> ya empezados
+              <strong className="num font-semibold text-ink-1">{int(startedCount)}</strong> {startedCount === 1 ? 'ya empezado' : 'ya empezados'}
             </span>
           )}
           <button

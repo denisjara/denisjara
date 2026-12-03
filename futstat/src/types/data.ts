@@ -1728,9 +1728,19 @@ export interface LearningUpdates {
   dataUpdatedAt?: string;
   /** recent successful builds that wrote the ledger, most recent FIRST (max 48) */
   recentBuilds: string[];
-  /** median hours between consecutive builds in the last 7 days (omitted with < 2 builds; ≤ LEARNING_MAX_GAP_HOURS) */
+  /**
+   * start of the build record: the oldest build kept in data-store/ledger/builds.json (this build included; with an
+   * empty record, this build's time). Nothing before it is known, so the cadence figures (recentBuilds, medianGapHours,
+   * maxGapHours) only cover builds since this instant. ≤ every recentBuilds entry and ≤ generatedAt. Files published
+   * before this field existed lack it: the app falls back to the oldest recentBuilds entry.
+   */
+  recordedSince: string;
+  /**
+   * median hours between consecutive RECORDED builds in the last 7 days (omitted with < 2 builds; ≤
+   * LEARNING_MAX_GAP_HOURS). If recordedSince is less than 7 days before generatedAt, it only covers since recordedSince.
+   */
   medianGapHours?: number;
-  /** largest gap (hours) between consecutive builds in the last 7 days (≤ LEARNING_MAX_GAP_HOURS) */
+  /** largest gap (hours) between consecutive RECORDED builds in the last 7 days (≤ LEARNING_MAX_GAP_HOURS); same window */
   maxGapHours?: number;
 }
 

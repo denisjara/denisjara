@@ -979,7 +979,7 @@ pull request a main ─▶ ci.yml: npm ci ─▶ npm audit ─▶ typecheck ─�
   tests o la compilación, no se despliega nada y la web sigue mostrando la última versión buena. Si ESPN no
   responde, la descarga termina con un aviso y se compila con el almacén de la ejecución anterior: la web muestra la
   fecha **real** de los datos (`meta.dataUpdatedAt`, la última descarga correcta; el indicador pasa a ámbar a las
-  30 h) y la validación **rechaza publicar si esa descarga tiene más de 72 h**, de modo que el job falla en rojo y
+  3 h) y la validación **rechaza publicar si esa descarga tiene más de 72 h**, de modo que el job falla en rojo y
   la web conserva la última versión buena. Una vulnerabilidad alta o crítica en una dependencia de producción
   (`npm audit`, al final del job para no impedir la descarga de datos) también bloquea la publicación. Más detalles en
   [`.github/SECURITY.md`](../.github/SECURITY.md).

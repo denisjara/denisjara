@@ -6,9 +6,9 @@ import { useCombo6 } from '../lib/data';
 import { useNow } from '../lib/hooks';
 import { defaultDay } from '../lib/daily';
 import { combo6Totals } from '../lib/combo6';
-import { capitalize, dayKey, fromDayKey, int, longDate, odds as fmtOdds, pct, plural, relativeDay, shortDate } from '../lib/format';
+import { capitalize, dayKey, fromDayKey, longDate, odds as fmtOdds, pct, plural, relativeDay, shortDate } from '../lib/format';
 import { Disclaimer, EmptyState, ErrorState, FilterChip, PageHeader, Section, Skeleton, SkeletonCard } from '../components';
-import { ComboTicket, Combo6Warning, HistoryBlock, HowItsBuilt } from './combo6/parts';
+import { ComboTicket, Combo6Warning, HistoryBlock, HowItsBuilt, combo6CountsEyebrow, combo6CountsLine } from './combo6/parts';
 
 /** «Hoy», «Mañana» o «jue 26 nov» para un día YYYY-MM-DD. */
 const dayName = (date: string, now: Date) => relativeDay(fromDayKey(date), now);
@@ -198,7 +198,7 @@ export default function Combo6Page() {
 
       <Section
         id="combinada"
-        eyebrow={`${plural(day.counts.eligibleMatches, 'partido')} con patas de ${int(day.counts.matches)} analizados`}
+        eyebrow={combo6CountsEyebrow(day.counts)}
         title={isRel ? `La combinada de ${name.toLowerCase()}` : 'La combinada'}
         icon={<Ticket />}
         description="Patas por hora de inicio. Toca una para ver el análisis del partido."
@@ -213,7 +213,7 @@ export default function Combo6Page() {
               <>
                 <span className="[overflow-wrap:anywhere]">{day.reason || 'Ninguna combinación cumple la regla ese día.'}</span> Mejor ninguna que una forzada.
                 <span className="mt-1 block text-2xs text-ink-3">
-                  {plural(day.counts.matches, 'partido')} analizados · {plural(day.counts.eligibleMatches, 'partido')} con alguna pata · {plural(day.counts.candidateLegs, 'pata candidata', 'patas candidatas')}
+                  {combo6CountsLine(day.counts)}
                 </span>
               </>
             }

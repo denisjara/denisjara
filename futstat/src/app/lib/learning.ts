@@ -3,8 +3,8 @@
  * estado, textos de la evidencia de cada prueba campeón/aspirante y ritmo de actualizaciones.
  * Sin React: se prueban en tests/app/learning-ui.test.ts.
  */
-import type { LearningChallenger, LearningFile, LearningLive, LearningParam, LearningRound, LearningTrend, LearningWeek } from '../../types/data';
-import { DASH, fromDayKey, int, num, pct, plural, shortDate } from './format';
+import type { LearningChallenger, LearningFile, LearningLive, LearningParam, LearningRound, LearningScores, LearningTrend, LearningUpdates, LearningWeek } from '../../types/data';
+import { DASH, dayKey, fromDayKey, int, num, pct, plural, shortDate, time } from './format';
 import { localizeDecimals } from './picks';
 
 const DAY_MS = 86_400_000;
@@ -94,6 +94,16 @@ const wmean = <T>(xs: T[], w: (x: T) => number, v: (x: T) => number | undefined)
   }
   return sw > 0 ? s / sw : undefined;
 };
+
+/**
+ * Pista del acierto 1X2 de unos totales: modelo y mercado en los MISMOS partidos con cuota («mod. 50,0 % · merc. 50,0 %
+ * (2 p.)»), como la del RPS. Nunca el modelo en todos sus partidos frente al mercado en un subconjunto (la cifra grande
+ * ya es la del modelo en todos). Sin partidos con cuota: «sin cuotas».
+ */
+export function accuracyHint(t: Pick<LearningScores, 'market'>): string {
+  const mk = t.market;
+  return mk && mk.n > 0 ? `mod. ${pct(mk.modelAccuracy, 1)} · merc. ${pct(mk.accuracy, 1)} (${int(mk.n)} p.)` : 'sin cuotas';
+}
 
 /** Agrega semanas (cualquier orden). Sin partidos → undefined. */
 export function poolWeeks(weeks: readonly LearningWeek[]): PooledScores | undefined {
@@ -496,6 +506,84 @@ export function cadence(recentBuilds: readonly string[], now: number): Cadence {
 export function everyText(hours: number): string {
   if (hours < 1) return `cada ${Math.max(1, Math.round(hours * 60))} min`;
   return `cada ${num(hours, 1)} h`;
+}
+
+/** Ventana de la mediana y del hueco máximo publicados (pipeline/learning/publish.ts → updatesOf): 7 días. */
+export const CADENCE_WINDOW_MS = 7 * DAY_MS;
+
+/**
+ * Inicio del registro de publicaciones (ms): updates.recordedSince; si no es válido (archivo anterior al campo), la
+ * publicación más antigua de recentBuilds y, sin ninguna, generatedAt. NaN si nada es una fecha válida.
+ */
+export function recordedSinceTime(u: Pick<LearningUpdates, 'recordedSince' | 'recentBuilds' | 'generatedAt'>): number {
+  const since = Date.parse(u.recordedSince);
+  if (Number.isFinite(since)) return since;
+  const builds = (u.recentBuilds ?? []).map((b) => Date.parse(b)).filter((t) => Number.isFinite(t));
+  return builds.length ? Math.min(...builds) : Date.parse(u.generatedAt);
+}
+
+/**
+ * Un instante para «desde …», en la zona horaria local: «las 16:34» si es el mismo día que `now`; si no, «el jue 3 dic,
+ * 16:34» (shortDate + time, como el resto de la página).
+ */
+export function sinceClockText(t: number, now: number): string {
+  return dayKey(t) === dayKey(now) ? `las ${time(t)}` : `el ${shortDate(t)}, ${time(t)}`;
+}
+
+/** Qué parte de las ventanas del ritmo cubre el registro de publicaciones. */
+export interface CadenceCoverage {
+  /** inicio del registro (ms; NaN si no consta) */
+  since: number;
+  /** el registro empieza después de generatedAt − 7 días: la mediana y el hueco máximo solo cubren desde `since` */
+  partialWindow: boolean;
+  /** el registro empieza dentro de las últimas 24 h: el recuento de 24 h solo cubre desde `since` */
+  partialDay: boolean;
+  /** `since` para «desde …»: «las 16:34» / «el jue 3 dic, 16:34» (vacío si no consta) */
+  sinceText: string;
+}
+
+/**
+ * Cobertura del registro de publicaciones. Con 7 días o más de registro, ninguna ventana es parcial y la página dice lo
+ * de siempre («últimos 7 días», «N publicaciones en 24 h»); con menos, dice desde cuándo cuentan sus cifras.
+ */
+export function cadenceCoverage(u: Pick<LearningUpdates, 'recordedSince' | 'recentBuilds' | 'generatedAt'>, now: number): CadenceCoverage {
+  const since = recordedSinceTime(u);
+  const gen = Date.parse(u.generatedAt);
+  const ok = Number.isFinite(since);
+  return {
+    since,
+    partialWindow: ok && since > (Number.isFinite(gen) ? gen : now) - CADENCE_WINDOW_MS,
+    partialDay: ok && since > now - DAY_MS,
+    sinceText: ok ? sinceClockText(since, now) : '',
+  };
+}
+
+/** «antes de las 16:34» / «antes del jue 3 dic, 16:34» (leyenda del tramo sin registro). */
+export function beforeSinceText(cov: CadenceCoverage): string {
+  return cov.sinceText.startsWith('el ') ? `antes del ${cov.sinceText.slice(3)}` : `antes de ${cov.sinceText}`;
+}
+
+/** Pista de «Ritmo (mediana)»: «últimos 7 días» o, con un registro más corto, «desde las 16:34 (inicio del registro)». */
+export function cadenceWindowText(cov: CadenceCoverage): string {
+  return cov.partialWindow ? `desde ${cov.sinceText} (inicio del registro)` : 'últimos 7 días';
+}
+
+/** Recuento de las últimas 24 h: «5 publicaciones en 24 h» o, con un registro más corto, «3 publicaciones desde las 16:34». */
+export function last24hText(n: number, cov: CadenceCoverage): string {
+  const pubs = plural(n, 'publicación', 'publicaciones');
+  return cov.partialDay ? `${pubs} desde ${cov.sinceText}` : `${pubs} en 24 h`;
+}
+
+/** Nota de la mediana en «Publicado»: «(mediana)» o «(mediana desde las 16:34)». */
+export function medianNoteText(cov: CadenceCoverage): string {
+  return cov.partialWindow ? `(mediana desde ${cov.sinceText})` : '(mediana)';
+}
+
+/** Pie del ritmo: el ritmo real y su peor hueco, y con un registro de menos de 7 días, que solo cubre lo registrado. */
+export function cadenceCaption(cov: CadenceCoverage): string {
+  const base =
+    'Cada publicación descarga resultados y cuotas, reajusta el modelo y vuelve a guardar las predicciones de los próximos partidos. Las tareas programadas pueden retrasarse; aquí se ve el ritmo real, con su peor hueco';
+  return cov.partialWindow ? `${base}, pero solo desde ${cov.sinceText}, cuando empezó este registro de publicaciones: lo anterior no consta.` : `${base}.`;
 }
 
 /** Tramo mínimo del eje del ritmo de publicación. */

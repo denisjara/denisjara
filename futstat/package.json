@@ -2,7 +2,7 @@
   "name": "futstat-lab",
   "private": true,
   "version": "1.0.0",
-  "description": "FutStat Lab — dashboard de analítica y predicción de fútbol actualizado a diario",
+  "description": "FutStat Lab — dashboard de analítica y predicción de fútbol actualizado aproximadamente cada hora",
   "type": "module",
   "engines": {
     "node": ">=20"

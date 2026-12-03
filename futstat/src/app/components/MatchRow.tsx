@@ -6,6 +6,8 @@ import { applyLive } from '../lib/live';
 import { SIDE_COLOR, type Side } from '../lib/colors';
 import { ev as fmtEv, odds as fmtOdds, pct, relativeDay, shortDate, time, topOutcome } from '../lib/format';
 import { pickMarketLabel, pickSelection } from '../lib/picks';
+import { staleLiveTitle } from '../lib/staleness';
+import { useLiveFreshness } from '../lib/useLiveFreshness';
 import { cx } from './Card';
 import { TeamCrest } from './TeamCrest';
 import { CompetitionBadge, StatusPill, matchHref } from './MatchStatus';
@@ -29,7 +31,7 @@ export interface MatchRowProps {
 const SIDES: Side[] = ['home', 'draw', 'away'];
 const SHORT: Record<Side, string> = { home: '1', draw: 'X', away: '2' };
 
-function Team({ team, score, showScore, winner }: { team: TeamRef; score?: number; showScore: boolean; winner: boolean }) {
+function Team({ team, score, showScore, winner, provisional }: { team: TeamRef; score?: number; showScore: boolean; winner: boolean; provisional?: boolean }) {
   return (
     <span className="flex min-w-0 items-center gap-2">
       <TeamCrest team={team} size={18} />
@@ -37,7 +39,9 @@ function Team({ team, score, showScore, winner }: { team: TeamRef; score?: numbe
         <span className="sm:hidden">{team.short || team.name}</span>
         <span className="hidden sm:inline">{team.name}</span>
       </span>
-      {showScore && <span className={cx('num w-5 shrink-0 text-right text-[14px] font-semibold', winner ? 'text-ink-1' : 'text-ink-2')}>{score ?? 0}</span>}
+      {showScore && (
+        <span className={cx('num w-5 shrink-0 text-right text-[14px] font-semibold', provisional ? 'text-ink-3' : winner ? 'text-ink-1' : 'text-ink-2')}>{score ?? 0}</span>
+      )}
     </span>
   );
 }
@@ -79,11 +83,14 @@ export function Mini1X2({ p, className }: { p: Prob1X2; className?: string }) {
 /**
  * Fila compacta de partido (listas por competición, calendario, resultados). Equipos apilados,
  * hora/estado a la izquierda y predicción a la derecha. Toda la fila es un enlace.
+ * Un «en vivo» envejecido (lib/staleness) sale «Sin actualizar», sin fondo de directo y con el marcador provisional.
  */
 export function MatchRow({ match: base, live, showComp, showDate, showPrediction = true, showHit, compact, className }: MatchRowProps) {
   const m = applyLive(base, live);
+  const fresh = useLiveFreshness(m, live);
   const pr = m.prediction;
   const showScore = (m.status === 'live' || m.status === 'finished') && !!m.score;
+  const provisional = m.status === 'live' && fresh.stale;
   const hw = showScore && m.score!.home > m.score!.away;
   const aw = showScore && m.score!.away > m.score!.home;
   const hit = m.predictionHit;
@@ -92,10 +99,11 @@ export function MatchRow({ match: base, live, showComp, showDate, showPrediction
       to={matchHref(m)}
       className={cx(
         'group grid grid-cols-[52px_minmax(96px,1fr)_auto] items-center gap-x-3 gap-y-1 px-3 py-2.5 transition-colors hover:bg-surface-2 sm:grid-cols-[64px_minmax(140px,1fr)_auto] sm:px-4',
-        m.status === 'live' && 'bg-live/[0.04]',
+        m.status === 'live' && !provisional && 'bg-live/[0.04]',
         className,
       )}
-      aria-label={`${m.home.name} contra ${m.away.name}${showScore ? `, ${m.score!.home}-${m.score!.away}` : ''}`}
+      aria-label={`${m.home.name} contra ${m.away.name}${showScore ? `, ${m.score!.home}-${m.score!.away}` : ''}${provisional ? `. ${staleLiveTitle(fresh)}` : ''}`}
+      title={provisional ? staleLiveTitle(fresh) : undefined}
     >
       <span className="flex flex-col items-start gap-0.5">
         {m.status === 'scheduled' ? (
@@ -105,7 +113,7 @@ export function MatchRow({ match: base, live, showComp, showDate, showPrediction
           </>
         ) : (
           <>
-            <StatusPill status={m.status} detail={m.statusDetail} date={m.date} />
+            <StatusPill status={m.status} detail={m.statusDetail} date={m.date} freshness={fresh} />
             {showDate && <span className="text-2xs text-ink-3">{shortDate(m.date)}</span>}
             {showHit && typeof hit === 'boolean' && <HitMark hit={hit} className="mt-0.5 inline-flex sm:hidden" />}
           </>
@@ -114,8 +122,8 @@ export function MatchRow({ match: base, live, showComp, showDate, showPrediction
 
       <span className="flex min-w-0 flex-col gap-1">
         {showComp && <CompetitionBadge compId={m.compId} name={m.compName} className="mb-0.5 text-2xs" />}
-        <Team team={m.home} score={m.score?.home} showScore={showScore} winner={hw} />
-        <Team team={m.away} score={m.score?.away} showScore={showScore} winner={aw} />
+        <Team team={m.home} score={m.score?.home} showScore={showScore} winner={hw} provisional={provisional} />
+        <Team team={m.away} score={m.score?.away} showScore={showScore} winner={aw} provisional={provisional} />
       </span>
 
       <span className="flex items-center gap-2 sm:gap-3">

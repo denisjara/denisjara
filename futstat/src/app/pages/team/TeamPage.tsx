@@ -67,7 +67,7 @@ export default function TeamPage() {
           <EmptyState
             icon={<Shield />}
             title={idx ? `${idx.name}: ficha no disponible` : 'Equipo no disponible'}
-            description="Todavía no hemos publicado el análisis detallado de este equipo. Los datos se actualizan cada día."
+            description="Todavía no hemos publicado el análisis detallado de este equipo. Los datos se actualizan aproximadamente cada hora."
             action={
               <Link to={idx ? `/c/${idx.compId}` : '/'} className="btn">
                 {idx ? 'Ver su competición' : 'Volver al inicio'}
@@ -253,7 +253,7 @@ export default function TeamPage() {
       </TabPanel>
 
       <TabPanel idBase="team" id="plantilla" active={tab}>
-        <Section id="team-squad" eyebrow="Estado de forma diario" title="Plantilla" icon={<Users />} description="Jugadores con minutos esta temporada: forma, goles, asistencias, tiros, tarjetas y faltas.">
+        <Section id="team-squad" eyebrow="Estado de forma" title="Plantilla" icon={<Users />} description="Jugadores con minutos esta temporada: forma, goles, asistencias, tiros, tarjetas y faltas.">
           <PlayersTable players={data.players} showTeam={false} caption={`Plantilla de ${team.name}`} maxHeight={720} />
         </Section>
       </TabPanel>

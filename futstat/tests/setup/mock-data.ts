@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** learning.json con el contrato actual (live.voided obligatorio): uno anterior se regenera. */
+/** learning.json con el contrato actual (live.voided y updates.recordedSince obligatorios): uno anterior se regenera. */
 function learningIsCurrent(file: string): boolean {
   try {
-    const f = JSON.parse(fs.readFileSync(file, 'utf8')) as { live?: { voided?: unknown } };
-    return typeof f?.live?.voided === 'number';
+    const f = JSON.parse(fs.readFileSync(file, 'utf8')) as { live?: { voided?: unknown }; updates?: { recordedSince?: unknown } };
+    return typeof f?.live?.voided === 'number' && typeof f?.updates?.recordedSince === 'string';
   } catch {
     return false;
   }
