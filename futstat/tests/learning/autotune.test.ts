@@ -6,12 +6,24 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MODEL } from '../../pipeline/config';
 import { HALF_LIFE_DAYS, LEAGUE_PRIOR_N, PRIOR_N, buildStatContext } from '../../pipeline/analytics/projections';
 import { refereeOptions } from '../../pipeline/analytics/referee';
 import { propsOppShrink } from '../../pipeline/analytics/playerFactors';
-import { MAIN_METRICS, PLAYER_METRICS, SEGMENTS, bootstrapByDay, runVariant, type EvalData, type MetricItem } from '../../pipeline/experiments/bench';
+import {
+  MAIN_METRICS,
+  PLAYER_METRICS,
+  SEGMENTS,
+  bootstrapByDay,
+  runVariant,
+  windowPairs,
+  type EvalData,
+  type MatchInfo,
+  type MetricItem,
+  type PredRow,
+  type WindowSpec,
+} from '../../pipeline/experiments/bench';
 import { PRODUCTION_VARIANT } from '../../pipeline/experiments/types';
 import { activeOverrides, modelParam, setActiveOverrides, withOverrides } from '../../pipeline/learning/overrides';
 import {
@@ -19,6 +31,7 @@ import {
   PARAM_BY_ID,
   ROTATION_SLOTS,
   TUNABLE_PARAMS,
+  TUNING_LOG_FILE_NAME,
   applyParamsFile,
   gridIndex,
   neighbours,
@@ -27,23 +40,31 @@ import {
 } from '../../pipeline/learning/params';
 import {
   RULE,
+  adjustedIndex,
   adjustedQuantile,
   compositeCI,
   decide,
+  evalWindow,
   isDue,
   isoWeekIndex,
   nextState,
   pickBest,
   readState,
+  readTuningLogChecked,
   rotationFor,
   roundId,
   roundWindows,
   runRound,
   writeState,
+  targetText,
   type TestedChallenger,
   type TuningRound,
   type WindowEval,
 } from '../../pipeline/learning/autotune';
+import { modelParameters } from '../../pipeline/publish/methodology';
+import type { BuildContext } from '../../pipeline/publish/context';
+import { main as autotuneMain, parseArgs, swallowedByNpm } from '../../scripts/autotune';
+import { checkLearningDir } from '../../scripts/check-store';
 import { SYN_CONFIGS, syntheticWorld } from '../analytics/synthetic';
 import { mulberry32 } from '../../src/lib/models';
 
@@ -125,7 +146,7 @@ describe('sobrescrituras de producción', () => {
     expect(overrides).toEqual({ 'elo.k': 23, 'props.oppForN': 9 });
     expect(warnings).toHaveLength(5);
     expect(validateOverrides([1, 2]).warnings).toHaveLength(1);
-    expect(validateOverrides(undefined)).toEqual({ overrides: {}, warnings: [] });
+    expect(validateOverrides(undefined)).toEqual({ overrides: {}, warnings: [], invalid: [] });
   });
 
   it('sin archivo: valores del código; con archivo: se activan solo los válidos', () => {
@@ -254,7 +275,7 @@ describe('regla pre-registrada', () => {
     expect(decide(ev({}), ev({})).decision).toBe('adoptado');
   });
 
-  it('como mucho una adopción por parámetro: la de Δ de selección más negativo', () => {
+  it('como mucho una adopción por RONDA (enmienda 2): la de Δ de selección más negativo de todos los parámetros', () => {
     const t = (paramId: string, to: number, delta: number, decision: TestedChallenger['decision'] = 'adoptado'): TestedChallenger => ({
       paramId,
       from: 20,
@@ -267,8 +288,27 @@ describe('regla pre-registrada', () => {
       reason: '',
     });
     const out = pickBest([t('elo.k', 18, -0.001), t('elo.k', 23, -0.002), t('stats.priorN', 32, -0.003), t('stats.priorN', 50, 0.1, 'rechazado')]);
-    expect(out.map((x) => x.decision)).toEqual(['rechazado', 'adoptado', 'adoptado', 'rechazado']);
-    expect(out[0].reason).toMatch(/otro vecino/);
+    expect(out.map((x) => x.decision)).toEqual(['rechazado', 'rechazado', 'adoptado', 'rechazado']);
+    expect(out[0].reason).toMatch(/un cambio por ronda \(enmienda 2\) y stats\.priorN 20 → 32/);
+    expect(out[1].reason).toMatch(/un cambio por ronda/);
+    expect(out[3].reason).toBe(''); // lo que ya estaba rechazado no se toca
+    // mismo parámetro: el motivo es el otro vecino
+    const same = pickBest([t('elo.k', 18, -0.003), t('elo.k', 23, -0.002)]);
+    expect(same.map((x) => x.decision)).toEqual(['adoptado', 'rechazado']);
+    expect(same[1].reason).toMatch(/otro vecino \(18\)/);
+    // empate exacto en Δ: decide el id del parámetro y luego el valor (determinista, sin depender del orden de entrada)
+    const tie = pickBest([t('stats.priorN', 32, -0.002), t('elo.k', 23, -0.002), t('elo.k', 18, -0.002)]);
+    expect(tie.map((x) => `${x.paramId}→${x.to} ${x.decision}`)).toEqual(['stats.priorN→32 rechazado', 'elo.k→23 rechazado', 'elo.k→18 adoptado']);
+    // sin nada que pase: no cambia nada
+    expect(pickBest([t('elo.k', 18, 0.1, 'rechazado'), t('elo.k', 23, NaN, 'sin datos')]).map((x) => x.decision)).toEqual(['rechazado', 'sin datos']);
+    // nunca más de una adopción, sea cual sea la mezcla
+    const rng = mulberry32(5);
+    for (let k = 0; k < 200; k++) {
+      const list = Array.from({ length: 1 + Math.floor(rng() * 8) }, (_, i) => t(['a', 'b', 'c'][i % 3], i, -rng() / 100, rng() < 0.5 ? 'adoptado' : 'rechazado'));
+      const before = list.filter((x) => x.decision === 'adoptado').length;
+      const after = pickBest(list).filter((x) => x.decision === 'adoptado').length;
+      expect(after).toBe(Math.min(1, before));
+    }
   });
 
   it('IC compuesto: con una métrica es el bootstrap por días del banco; con varias, la media de sus Δ', () => {
@@ -367,7 +407,8 @@ describe('comparaciones múltiples (enmienda 1)', () => {
       if (pickBest(tNew).some((t) => t.decision === 'adoptado')) adoptedNew++;
       if (pickBest(tOld).some((t) => t.decision === 'adoptado')) adoptedOld++;
     }
-    // semilla fija: regla original 12/150 (8 %), con la enmienda 4/150 (2,7 %; esperado ≈ 0,5 × 6 × 0,025/6 ≈ 1,3 %)
+    // semilla fija: regla original 12/150 (8 %); con la enmienda 1, 4/150 con el índice ⌊q·(R − 1)⌋ de antes y 2/150
+    // (1,3 %) con el ⌈q·(R − 1)⌉ de la enmienda 2 (esperado ≈ 0,5 × 6 × 0,025/6 ≈ 1,3 %)
     expect(adoptedOld / ROUNDS).toBeGreaterThan(0.05);
     expect(adoptedNew / ROUNDS).toBeLessThanOrEqual(0.04);
   }, 60_000);
@@ -427,4 +468,428 @@ describe('estado en disco', () => {
     expect(a.newOverrides).toEqual({ 'elo.k': 23 });
     expect(activeOverrides()).toEqual({});
   }, 120_000);
+});
+
+describe('enmienda 2: límite corregido con el estadístico de orden por arriba', () => {
+  /** Réplicas ordenadas del bootstrap por días de UNA métrica (el mismo sorteo que compositeCI). */
+  const replicates = (items: readonly MetricItem[], reps: number = RULE.reps, seed: number = RULE.seed): number[] => {
+    const days = [...new Set(items.map((x) => x.day))].sort();
+    const idx = new Map(days.map((d, i) => [d, i]));
+    const s = new Float64Array(days.length);
+    const c = new Float64Array(days.length);
+    for (const x of items) {
+      s[idx.get(x.day)!] += x.v - x.b;
+      c[idx.get(x.day)!] += 1;
+    }
+    const rng = mulberry32(seed);
+    const res: number[] = [];
+    for (let r = 0; r < reps; r++) {
+      let ss = 0;
+      let cc = 0;
+      for (let j = 0; j < days.length; j++) {
+        const i = Math.floor(rng() * days.length);
+        ss += s[i];
+        cc += c[i];
+      }
+      res.push(cc > 0 ? ss / cc : 0);
+    }
+    return res.sort((a, b) => a - b);
+  };
+
+  it('índices: con 1.000 réplicas y m = 6, la 996.ª (99,6 %); nunca quedan más réplicas por encima que 0,025/m de ellas', () => {
+    expect(adjustedIndex(adjustedQuantile(6), 1000)).toBe(995);
+    expect(adjustedIndex(adjustedQuantile(5), 1000)).toBe(995);
+    expect(adjustedIndex(adjustedQuantile(4), 1000)).toBe(993);
+    expect(adjustedIndex(adjustedQuantile(3), 1000)).toBe(991);
+    expect(adjustedIndex(adjustedQuantile(1), 1000)).toBe(975);
+    for (let m = 1; m <= 12; m++) {
+      for (const reps of [200, 1000, 5000]) {
+        const i = adjustedIndex(adjustedQuantile(m), reps);
+        expect(reps - 1 - i, `m=${m} R=${reps}`).toBeLessThanOrEqual(Math.floor((RULE.familyAlpha / m) * reps + 1e-9));
+      }
+    }
+    // productos enteros: sin saltos por el redondeo binario; acotado a las réplicas
+    expect(adjustedIndex(0.5, 3)).toBe(1);
+    expect(adjustedIndex(1, 1000)).toBe(999);
+    expect(adjustedIndex(0, 1000)).toBe(0);
+  });
+
+  it('compositeCI devuelve exactamente la réplica 996.ª (adjOrder) y la decisión cambia frente a la 995.ª de antes', () => {
+    const items: MetricItem[] = [];
+    for (let d = 0; d < 56; d++) {
+      for (let k = 0; k < 27; k++) items.push({ day: `d${String(d).padStart(2, '0')}`, matchId: `${d}-${k}`, b: 0.2, v: 0.2 + Math.sin(d * 13 + k * 7) * 0.01 + Math.cos(d * 3) * 0.002 });
+    }
+    const res = replicates(items);
+    const plain = compositeCI([items]);
+    expect(plain.ciHigh).toBe(res[974]); // el IC 95 % no cambia (como bootstrapByDay del banco)
+    expect(plain.adjOrder).toBeUndefined();
+    const adj = compositeCI([items], RULE.reps, RULE.seed, adjustedQuantile(6));
+    expect(adj.ciHighAdj).toBe(res[995]);
+    expect(adj.adjOrder).toBe(996);
+    expect(res.filter((x) => x > adj.ciHighAdj!).length).toBeLessThanOrEqual(4);
+    // todos los Δ desplazados para que el 0 quede entre la réplica 995.ª y la 996.ª
+    expect(res[995]).toBeGreaterThan(res[994]);
+    const mid = (res[994] + res[995]) / 2;
+    const shifted = items.map((x) => ({ ...x, v: x.v - mid }));
+    const sel: WindowEval = { ...compositeCI([shifted], RULE.reps, RULE.seed, adjustedQuantile(6)), worse: [] };
+    expect(sel.ciHigh).toBeLessThan(0);
+    expect(sel.ciHighAdj!).toBeGreaterThan(0); // con la 995.ª (regla anterior) quedaba por debajo de 0 y se adoptaba
+    const fresh: WindowEval = { delta: -0.001, ciLow: -0.002, ciHigh: 0, n: 200, worse: [] };
+    expect(decide(sel, fresh)).toMatchObject({ decision: 'rechazado', reason: expect.stringMatching(/varios aspirantes/) });
+  });
+});
+
+describe('enmienda 2: totals.s se mide solo donde actúa', () => {
+  it('registro: segmento «sin-linea-goles» = sin línea de goles de la casa y fuera de las copas nacionales', () => {
+    const p = PARAM_BY_ID.get('totals.s')!;
+    expect(p.segment).toBe('sin-linea-goles');
+    const seg = SEGMENTS.find((s) => s.id === 'sin-linea-goles')!;
+    const info = (kind: MatchInfo['kind']) => ({ kind }) as MatchInfo;
+    const row = (mt: boolean) => ({ mt }) as PredRow;
+    expect(seg.test(info('league'), row(false))).toBe(true);
+    expect(seg.test(info('continental'), row(false))).toBe(true);
+    expect(seg.test(info('cup'), row(false))).toBe(false);
+    expect(seg.test(info('league'), row(true))).toBe(false);
+    expect(targetText(p)).toMatch(/segmento Sin línea de goles/);
+  });
+
+  it('datos sintéticos: fuera del segmento el aspirante no cambia nada y n cuenta solo los partidos del segmento', () => {
+    const w = syntheticWorld(7);
+    // todo como temporada actual (se predicen también las copas) y cuotas en parte de la liga A: con línea de goles
+    // (fuera del segmento) y solo 1X2 (dentro)
+    let k = 0;
+    for (const st of w.stores) {
+      for (const m of st.matches) {
+        m.currentSeason = true;
+        if (m.compId !== 'liga-a' || m.status !== 'finished') continue;
+        k++;
+        if (k % 4 === 0) m.odds = { provider: 'X', home: 2.2, draw: 3.3, away: 3.4, totalLine: 2.5, over: 1.9, under: 1.95 };
+        else if (k % 4 === 1) m.odds = { provider: 'X', home: 2.2, draw: 3.3, away: 3.4 };
+      }
+    }
+    const data: EvalData = { stores: w.stores, configs: SYN_CONFIGS, now: new Date(w.refDate), fingerprint: 'syn' };
+    const p = PARAM_BY_ID.get('totals.s')!;
+    const champion = runVariant(PRODUCTION_VARIANT, data);
+    const infos = champion.infos!;
+    const parts = { ratings: !p.affects.ratings, dc: !p.affects.dc, stats: !p.affects.stats, players: !p.affects.players };
+    const run = withOverrides({ 'totals.s': 0.8 }, () => runVariant(PRODUCTION_VARIANT, data, { infos, reuse: champion, reuseParts: parts }));
+    const all: WindowSpec = { name: 'todo', label: 'todo', from: 0, to: Date.parse('2100-01-01T00:00:00Z'), season: 'any' };
+    const { pairs } = windowPairs(champion, run, infos, all);
+    const seg = SEGMENTS.find((s) => s.id === 'sin-linea-goles')!;
+    let changed = 0;
+    let inSeg = 0;
+    let cups = 0;
+    let withLine = 0;
+    let only1x2 = 0;
+    for (const x of pairs) {
+      expect(x.b.mt).toBe(x.v.mt);
+      if (x.b.lh !== x.v.lh || x.b.la !== x.v.la) {
+        changed++;
+        expect(seg.test(x.i, x.b), x.i.id).toBe(true);
+      }
+      if (seg.test(x.i, x.b)) inSeg++;
+      if (x.i.kind === 'cup') cups++;
+      if (x.b.mt) withLine++;
+      else if (x.b.mk) only1x2++;
+    }
+    expect(cups).toBeGreaterThan(0);
+    expect(withLine).toBeGreaterThan(10);
+    expect(only1x2).toBeGreaterThan(10);
+    expect(changed).toBeGreaterThan(0);
+    const ev = evalWindow(p, champion, run, infos, all);
+    expect(ev.n).toBe(inSeg);
+    expect(ev.n).toBe(pairs.length - cups - withLine);
+    // sin el segmento (como antes de la enmienda) n contaba también lo que el parámetro no puede cambiar
+    expect(evalWindow({ ...p, segment: undefined }, champion, run, infos, all).n).toBe(pairs.length);
+  }, 120_000);
+});
+
+describe('enmienda 2: rotación (aclaración del punto 3, sin cambio de código)', () => {
+  it('turno = semanas completas desde el lunes 29-dic-2025 00:00 UTC, módulo 4, sin reiniciar con el año', () => {
+    expect(isoWeekIndex(new Date('2025-12-29T00:00:00Z'))).toBe(0);
+    expect(isoWeekIndex(new Date('2026-01-04T23:59:59Z'))).toBe(0);
+    expect(isoWeekIndex(new Date('2026-01-05T00:00:00Z'))).toBe(1);
+    const r1 = rotationFor(new Date('2026-12-03T14:22:09Z')); // r-2026-12-03, semana ISO 49
+    expect(r1.slot).toBe(0);
+    expect(r1.params.map((p) => p.id)).toEqual(['elo.k', 'stats.priorN', 'referee.kCards']);
+    expect(rotationFor(new Date('2026-12-10T12:00:00Z')).slot).toBe(1);
+    expect(isoWeekIndex(new Date('2026-12-28T12:00:00Z'))).toBe(52); // semana ISO 53 de 2026
+    expect(rotationFor(new Date('2026-12-28T12:00:00Z')).slot).toBe(0);
+    expect(rotationFor(new Date('2027-01-04T00:00:00Z')).slot).toBe(1);
+  });
+});
+
+describe('tabla de parámetros publicada (model.json → /modelo «Configuración actual»)', () => {
+  const stubCtx = {
+    suite: { eloBuild: { drawParams: { drawBase: 0.28, drawScale: 400 } }, eloGoal: { a: 0.3, c: 0.1 }, dcModels: new Map() },
+    refDate: '2026-12-03',
+  } as unknown as BuildContext;
+  const flatModel = (): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    const flat = (prefix: string, v: unknown) => {
+      if (v && typeof v === 'object') for (const [sk, sv] of Object.entries(v)) flat(`${prefix}.${sk}`, sv);
+      else out[prefix] = v;
+    };
+    for (const [k, v] of Object.entries(MODEL)) flat(k, v);
+    return out;
+  };
+  const es = (v: number) => String(v).replace('.', ',');
+
+  it('modelKey apunta al valor del código en MODEL; los ajustables que no viven en MODEL se publican con su id', () => {
+    const flat = flatModel();
+    expect(TUNABLE_PARAMS.filter((p) => p.modelKey).map((p) => p.modelKey).sort()).toEqual([
+      'dcXi',
+      'eloHomeAdv',
+      'eloK',
+      'propsOppShrink.agN',
+      'propsOppShrink.forN',
+      'referee.kCards',
+      'referee.kFouls',
+      'totalShrink.s',
+    ]);
+    for (const p of TUNABLE_PARAMS) {
+      if (p.modelKey) expect(flat[p.modelKey], p.id).toBe(p.codeDefault);
+      else expect(flat[p.id], p.id).toBeUndefined();
+    }
+    const out = modelParameters(stubCtx);
+    for (const p of TUNABLE_PARAMS) expect(out[p.modelKey ?? p.id], p.id).toBe(p.codeDefault);
+    expect(out.simIterations).toBe(MODEL.simIterations);
+  });
+
+  it('con sobrescrituras: cada fila lleva el valor que usa el build, marcado como cambiado por el autoajuste', () => {
+    const ov: Record<string, number> = {
+      'elo.k': 23,
+      'elo.homeAdv': 70,
+      'dc.xi': 0.0015,
+      'referee.kCards': 40,
+      'referee.kFouls': 23,
+      'totals.s': 0.6,
+      'props.oppForN': 9,
+      'props.oppAgN': 30,
+      'stats.priorN': 32,
+      'stats.halfLifeDays': 125,
+      'stats.leaguePriorN': 30,
+      'players.rateHalfLifeDays': 365,
+    };
+    expect(validateOverrides(ov)).toMatchObject({ overrides: ov, warnings: [] });
+    expect(Object.keys(ov).sort()).toEqual(TUNABLE_PARAMS.map((p) => p.id).sort());
+    const out = withOverrides(ov, () => modelParameters(stubCtx));
+    for (const p of TUNABLE_PARAMS) expect(out[p.modelKey ?? p.id], p.id).toBe(`${es(ov[p.id])} (por defecto ${es(p.codeDefault)}, cambiado por el autoajuste)`);
+    expect(out.eloK).toBe('23 (por defecto 20, cambiado por el autoajuste)');
+    expect(out.dcXi).toBe('0,0015 (por defecto 0,0019, cambiado por el autoajuste)');
+    // son los valores que lee el núcleo
+    withOverrides(ov, () => {
+      expect(refereeOptions()).toEqual({ kCards: 40, kFouls: 23 });
+      expect(propsOppShrink()).toEqual({ forN: 9, agN: 30 });
+      expect(modelParam('elo.k', MODEL.eloK)).toBe(23);
+    });
+    // una sola sobrescritura: el resto sigue con el número del código
+    const one = withOverrides({ 'elo.k': 23 }, () => modelParameters(stubCtx));
+    expect(one.eloK).toBe('23 (por defecto 20, cambiado por el autoajuste)');
+    expect(one.dcXi).toBe(MODEL.dcXi);
+    expect(one['stats.priorN']).toBe(PRIOR_N);
+  });
+});
+
+describe('estado ilegible: learn:tune no empieza de cero (sale con 1 sin escribir nada)', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const quiet = () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  };
+  const snapshot = (dir: string) => Object.fromEntries(fs.readdirSync(dir).sort().map((f) => [f, fs.readFileSync(path.join(dir, f), 'utf8')]));
+  const okRound = (at: string) => ({
+    id: `r-${at.slice(0, 10)}`,
+    at,
+    windows: { select: { from: at, to: at, n: 1 }, fresh: { from: at, to: at, n: 1 } },
+    slot: 0,
+    params: [],
+    champion: {},
+    tested: [],
+    adopted: [],
+    seconds: 1,
+  });
+  const goodParams = () => ({
+    version: 1,
+    updatedAt: '2026-11-26T10:00:00.000Z',
+    overrides: { 'stats.priorN': 32 },
+    history: [{ at: '2026-11-26T10:00:00.000Z', paramId: 'stats.priorN', from: 40, to: 32, roundId: 'r-2026-11-26' }],
+  });
+  const seed = (dir: string, params: unknown = goodParams(), log: unknown = [okRound('2026-11-26T10:00:00.000Z'), okRound('2026-12-03T10:00:00.000Z')]) => {
+    fs.writeFileSync(path.join(dir, PARAMS_FILE_NAME), typeof params === 'string' ? params : JSON.stringify(params, null, 2));
+    fs.writeFileSync(path.join(dir, TUNING_LOG_FILE_NAME), typeof log === 'string' ? log : JSON.stringify(log, null, 2));
+  };
+
+  it('readState: lo que no se puede leer o validar es un problema; un id retirado del registro, solo un aviso', () => {
+    const dir = tmpDir();
+    expect(readState(dir).problems).toEqual([]); // sin archivos: primera ronda, sin problemas
+    seed(dir);
+    expect(readState(dir)).toMatchObject({ problems: [], warnings: [], overrides: { 'stats.priorN': 32 } });
+    expect(readState(dir).log).toHaveLength(2);
+    seed(dir, { ...goodParams(), overrides: { 'stats.priorN': 32, 'ya.no.existe': 3 } });
+    expect(readState(dir)).toMatchObject({ problems: [], overrides: { 'stats.priorN': 32 } });
+    expect(readState(dir).warnings).toEqual(['parámetro desconocido «ya.no.existe»: se ignora']);
+    const full = JSON.stringify([okRound('2026-11-26T10:00:00.000Z'), okRound('2026-12-03T10:00:00.000Z')]);
+    seed(dir, goodParams(), full.slice(0, full.length - 40));
+    expect(readTuningLogChecked(dir)).toMatchObject({ log: [], problems: [expect.stringMatching(/tuning-log\.json ilegible/)] });
+    seed(dir, goodParams(), [okRound('2026-11-26T10:00:00.000Z'), { ...okRound('2026-12-03T10:00:00.000Z'), at: 'basura' }]);
+    expect(readTuningLogChecked(dir)).toMatchObject({ problems: [expect.stringMatching(/1 de 2 rondas mal formadas/)] });
+    expect(readTuningLogChecked(dir).log.map((r) => r.id)).toEqual(['r-2026-11-26']);
+  });
+
+  it('readState: tuning-log.json con rondas sin params.json es un problema (no se reconstruye desde los valores del código)', () => {
+    const dir = tmpDir();
+    const adoptedRound = {
+      ...okRound('2026-11-26T10:00:00.000Z'),
+      tested: [{ paramId: 'elo.k', label: 'K del Elo', from: 20, to: 23, decision: 'adoptado' }],
+      adopted: ['elo.k: 20 → 23'],
+    };
+    fs.writeFileSync(path.join(dir, TUNING_LOG_FILE_NAME), JSON.stringify([adoptedRound, okRound('2026-12-03T10:00:00.000Z')]));
+    const st = readState(dir);
+    expect(st.problems).toEqual([expect.stringMatching(/params\.json falta pero tuning-log\.json registra 2 rondas \(1 con cambios adoptados\)/)]);
+    expect(st.params).toBeNull();
+    // check-store lo avisa (no bloquea la publicación: el build sigue con los valores del código)
+    expect(checkLearningDir(dir).warnings).toEqual([expect.stringMatching(/registra 2 rondas pero falta params\.json/)]);
+    expect(checkLearningDir(dir).problems).toEqual([]);
+    // sin rondas, o con params.json: nada
+    fs.writeFileSync(path.join(dir, TUNING_LOG_FILE_NAME), '[]');
+    expect(readState(dir).problems).toEqual([]);
+    expect(checkLearningDir(dir).warnings).toEqual([]);
+    seed(dir);
+    expect(readState(dir).problems).toEqual([]);
+    expect(checkLearningDir(dir).warnings).toEqual([]);
+  });
+
+  const cases: [string, (dir: string) => void][] = [
+    ['tuning-log.json truncado', (d) => seed(d, goodParams(), JSON.stringify([okRound('2026-12-03T10:00:00.000Z')]).slice(0, 60))],
+    ['tuning-log.json no es una lista', (d) => seed(d, goodParams(), { rondas: [] })],
+    ['una ronda mal formada', (d) => seed(d, goodParams(), [okRound('2026-11-26T10:00:00.000Z'), { id: 'r-x', at: 'basura' }])],
+    ['params.json truncado', (d) => seed(d, JSON.stringify(goodParams()).slice(0, 40))],
+    ['params.json de otra versión', (d) => seed(d, { ...goodParams(), version: 2 })],
+    ['sobrescritura fuera de la rejilla', (d) => seed(d, { ...goodParams(), overrides: { 'stats.priorN': 41 } })],
+    ['sobrescritura no numérica', (d) => seed(d, { ...goodParams(), overrides: { 'stats.priorN': '32' } })],
+    ['historial con una entrada mal formada', (d) => seed(d, { ...goodParams(), history: [...goodParams().history, { bad: 1 }] })],
+    // lo mismo que rechaza el validador en lo publicado (id con otro formato, ronda vacía, valores no finitos, fecha ilegible)
+    ['historial con un id de parámetro no válido', (d) => seed(d, { ...goodParams(), history: [{ ...goodParams().history[0], paramId: 'Stats prior' }] })],
+    ['historial con la ronda vacía', (d) => seed(d, { ...goodParams(), history: [{ ...goodParams().history[0], roundId: ' ' }] })],
+    ['historial con una fecha ilegible', (d) => seed(d, { ...goodParams(), history: [{ ...goodParams().history[0], at: 'ayer' }] })],
+    ['historial que no es una lista', (d) => seed(d, { ...goodParams(), history: {} })],
+    ['falta overrides', (d) => seed(d, { version: 1, updatedAt: 'x', history: [] })],
+    // tuning-log.json con rondas (y una adopción) pero sin params.json: el campeón y su historial se han perdido
+    ['falta params.json con rondas en tuning-log.json', (d) => {
+      seed(d, goodParams(), [okRound('2026-11-26T10:00:00.000Z'), { ...okRound('2026-12-03T10:00:00.000Z'), adopted: ['elo.k: 20 → 23'] }]);
+      fs.rmSync(path.join(d, PARAMS_FILE_NAME));
+    }],
+  ];
+  it.each(cases)('%s → 1 y el estado queda intacto (también con --force y en --dry-run)', async (_name, mutate) => {
+    const dir = tmpDir();
+    mutate(dir);
+    expect(readState(dir).problems.length).toBeGreaterThan(0);
+    const before = snapshot(dir);
+    quiet();
+    expect(await autotuneMain([`--state-dir=${dir}`, '--force'], {})).toBe(1);
+    expect(await autotuneMain([`--state-dir=${dir}`, '--force', '--dry-run'], {})).toBe(1);
+    expect(snapshot(dir)).toEqual(before);
+  });
+
+  it('una última ronda posterior a ahora (fecha imposible) → 1 sin escribir nada', async () => {
+    const dir = tmpDir();
+    seed(dir, goodParams(), [okRound('2026-11-26T10:00:00.000Z'), okRound('2099-01-01T00:00:00.000Z')]);
+    const before = snapshot(dir);
+    quiet();
+    expect(await autotuneMain([`--state-dir=${dir}`], {})).toBe(1);
+    expect(snapshot(dir)).toEqual(before);
+  });
+
+  it('con el estado sano y sin ronda pendiente: 0 sin escribir nada', async () => {
+    const dir = tmpDir();
+    seed(dir);
+    const before = snapshot(dir);
+    quiet();
+    expect(await autotuneMain(['--dry-run', `--state-dir=${dir}`, '--now=2026-12-04T00:00:00Z'], {})).toBe(0);
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/no toca ronda/));
+    // también con «--opción valor» separados
+    expect(await autotuneMain(['--dry-run', '--state-dir', dir, '--now', '2026-12-04T00:00:00Z'], {})).toBe(0);
+    // con force=true / dry-run=true en .npmrc (npm los exporta como npm_config_*) y la orden bien escrita: no se rechaza
+    const npmrc = { npm_config_force: 'true', npm_config_dry_run: 'true', npm_config_user_agent: 'npm/10.9.9' };
+    expect(await autotuneMain(['--dry-run', `--state-dir=${dir}`, '--now=2026-12-04T00:00:00Z'], npmrc)).toBe(0);
+    expect(console.error).not.toHaveBeenCalledWith(expect.stringMatching(/no lo recibe/));
+    expect(snapshot(dir)).toEqual(before);
+  });
+});
+
+describe('learn:tune: llamadas incorrectas (sale con 2 sin hacer nada)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('opciones que npm se ha quedado por faltar el «--» (npm run learn:tune --dry-run)', async () => {
+    expect(swallowedByNpm({ npm_config_dry_run: 'true' })).toEqual(['--dry-run']);
+    expect(swallowedByNpm({ npm_config_force: 'true', npm_config_state_dir: '/x', npm_config_now: '2027', npm_config_params: 'a', npm_config_user_agent: 'npm/10' })).toEqual([
+      '--now',
+      '--state-dir',
+      '--params',
+    ]);
+    expect(swallowedByNpm({ npm_config_user_agent: 'npm/10.9.9', npm_config_cache: '/root/.npm', npm_config_loglevel: 'silent' })).toEqual([]);
+    const dir = tmpDir();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await autotuneMain([], { npm_config_dry_run: 'true' })).toBe(2);
+    expect(await autotuneMain([`--state-dir=${dir}`, '--force'], { npm_config_dry_run: 'true' })).toBe(2);
+    expect(await autotuneMain([`--state-dir=${dir}`], { npm_config_now: '2027-03-01T00:00:00Z' })).toBe(2);
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/npm run learn:tune -- --dry-run/));
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/\.npmrc/));
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('configuración de npm (.npmrc o npm_config_*) sin una opción perdida: swallowedByNpm no la cuenta', () => {
+    // force=true en ~/.npmrc (habitual para dependencias) no significa que faltara el «--»: perder --force es seguro.
+    expect(swallowedByNpm({ npm_config_force: 'true' })).toEqual([]);
+    // la misma opción llega también en los argumentos: no se ha perdido
+    expect(swallowedByNpm({ npm_config_dry_run: 'true', npm_config_state_dir: '/x' }, ['--dry-run', '--state-dir=/y'])).toEqual([]);
+    expect(swallowedByNpm({ npm_config_now: '2027' }, ['--dry-run', '--now', '2026-12-04T00:00:00Z'])).toEqual([]);
+    expect(swallowedByNpm({ npm_config_dry_run: 'false' })).toEqual([]);
+    // pero una opción de .npmrc que no llega al script sigue bloqueando (no se escribe en el estado real por sorpresa)
+    expect(swallowedByNpm({ npm_config_dry_run: 'true' }, ['--state-dir=/y'])).toEqual(['--dry-run']);
+  });
+
+  it.each([
+    [['dry-run']],
+    [['force']],
+    [['--dry-run', 'force']],
+    [['--banana']],
+    [['-n']],
+    [['--now=2027-03-01T00:00:00Z']],
+    [['--force', '--now=2027-03-01T00:00:00Z']],
+    [['--params=elo.k']],
+    [['--dry-run', '--params=no.existe']],
+    [['--dry-run', '--now=mañana']],
+    [['--dry-run', '--now']],
+    [['--dry-run', '--params=']],
+  ])('%j → 2', async (args) => {
+    const dir = tmpDir();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await autotuneMain([...args, `--state-dir=${dir}`], {})).toBe(2);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('lectura de argumentos: «--x=v» y «--x v»; palabras sueltas y opciones desconocidas aparte; vale la primera', () => {
+    expect(parseArgs(['--dry-run', '--state-dir', '/a', '--now=2026-12-04', '--params', 'elo.k,dc.xi', '--force'])).toEqual({
+      opts: new Map([
+        ['dry-run', ''],
+        ['state-dir', '/a'],
+        ['now', '2026-12-04'],
+        ['params', 'elo.k,dc.xi'],
+        ['force', ''],
+      ]),
+      unknown: [],
+    });
+    expect(parseArgs(['dry-run', '--dry-run', 'force', '--banana', '-n']).unknown).toEqual(['dry-run', 'force', '--banana', '-n']);
+    expect(parseArgs(['--state-dir', '--dry-run']).opts.get('state-dir')).toBe('');
+    expect(parseArgs(['--state-dir=/a', '--state-dir=/b']).opts.get('state-dir')).toBe('/a');
+  });
+
+  it('--state-dir vacío → 2 (nunca cae en el estado real)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await autotuneMain(['--dry-run', '--state-dir='], {})).toBe(2);
+    expect(await autotuneMain(['--dry-run', '--state-dir'], {})).toBe(2);
+  });
 });

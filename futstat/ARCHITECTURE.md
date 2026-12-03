@@ -1,9 +1,13 @@
 # FutStat Lab — Arquitectura (contrato de módulos)
 
-Dashboard de analítica y predicción de fútbol. Un **pipeline Node** descarga cada día datos
-públicos de ESPN, ajusta modelos estadísticos y publica JSON estático en `public/data/`.
+Dashboard de analítica y predicción de fútbol. Un **pipeline Node** descarga datos públicos de
+ESPN, ajusta modelos estadísticos y publica JSON estático en `public/data/`.
 Una **app React** (Vite + TypeScript + Tailwind) lee esos JSON. Un workflow de GitHub Actions
-ejecuta el pipeline a diario y despliega en GitHub Pages.
+(`.github/workflows/futstat-daily.yml`) ejecuta el pipeline aproximadamente cada hora y despliega
+en GitHub Pages: lo lanza un latido (`futstat-heartbeat.yml`) cuando la web publicada tiene 60 min
+o más, porque los cron de GitHub casi no se entregaban; los cron de los dos workflows (cada 2 h)
+quedan solo de respaldo. Tras cada despliegue correcto, el mismo workflow guarda el registro en
+vivo (job `promote`) y, si toca, ejecuta la ronda semanal de autoajuste (job `learn`).
 
 ```
 futstat/
@@ -19,8 +23,10 @@ futstat/
   pipeline/build.ts          CLI: data-store → public/data/*.json
   pipeline/experiments/      Banco de pruebas de modelos: variantes con ganchos (types.ts), motor (bench.ts); ver su README
   pipeline/learning/         Aprendizaje: registro en vivo de predicciones (ledger.ts → data-store/ledger/<AAAA-MM>.json,
-                             congeladas al inicio y liquidadas a 90'), métricas (track.ts), learning.json (publish.ts) y
-                             autoajuste semanal campeón/aspirante (params.ts, autotune.ts → data-store/learning/)
+                             congeladas al inicio y liquidadas a 90'; liquidadas / pendientes / anuladas), métricas
+                             (track.ts), learning.json (publish.ts, últimas 12 rondas) y autoajuste semanal
+                             campeón/aspirante (params.ts, autotune.ts → data-store/learning/, CLI scripts/autotune.ts =
+                             npm run learn:tune)
   scripts/mock-data.ts       Genera JSON falsos (pero realistas) en public/mock-data/ para desarrollar la UI
   scripts/validate-data.ts   Puerta de calidad de los JSON publicados (contrato + cordura + frescura)
   scripts/check-store.ts     Puerta de calidad del data-store en CI (integridad + sin recortes)
@@ -173,10 +179,17 @@ scoreSet(items: { p: Prob1X2; outcome: 0 | 1 | 2 }[]): ScoreSet;
    predicciones de próximos partidos (ensamble DC + Elo + mercado sin margen) → mercados, proyecciones (córners, tarjetas,
    tiros, tiros a puerta, faltas, fueras de juego; binomial negativa con shrinkage) → jugadores (forma + props) → simulación
    Monte Carlo de temporada → backtest walk-forward → popularidad → escribe `public/data/*` según `src/types/data.ts`.
+   Además congela en el registro en vivo (`data-store/ledger/`, salvo `--no-ledger`) las predicciones de los partidos
+   próximos, liquida las terminadas y publica `learning.json` (página `/aprendizaje`).
+3. `scripts/autotune.ts` (`npm run learn:tune -- [opciones]`): ronda semanal de autoajuste con la regla pre-registrada
+   de `pipeline/learning/autotune.ts`; escribe `data-store/learning/params.json` y `tuning-log.json`, que el siguiente
+   build lee.
 
 ## App (src/app)
 
-HashRouter. Rutas: `/` (Inicio), `/partidos` (calendario), `/c/:compId` (liga/competición con pestañas),
-`/m/:matchId` (análisis de partido), `/t/:teamId` (equipo), `/jugadores`, `/valor` (apuestas de valor), `/modelo` (metodología + backtest).
+HashRouter. Rutas (`src/app/routes.tsx`): `/` (Inicio), `/hoy` (pronósticos del día), `/cuota-alta`,
+`/combinada-6`, `/partidos` (calendario), `/c/:compId` (liga/competición con pestañas), `/m/:matchId` (análisis de
+partido), `/t/:teamId` (equipo), `/jugadores`, `/valor` (apuestas de valor), `/confianza` (alta confianza),
+`/modelo` (metodología + backtest) y `/aprendizaje` (registro en vivo y autoajuste).
 Datos: `fetch(`${import.meta.env.BASE_URL}${import.meta.env.VITE_DATA_DIR ?? 'data'}/<archivo>.json`)`.
 En vivo: la app consulta directamente el scoreboard de ESPN del día (CORS abierto) cada 60 s para actualizar marcadores.

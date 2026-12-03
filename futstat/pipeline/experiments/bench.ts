@@ -387,6 +387,11 @@ export interface PredRow {
   la: number;
   /** la predicción usó mercado (cuotas 1X2 válidas) */
   mk: boolean;
+  /**
+   * la predicción tenía línea de goles de la casa (más/menos 2,5): con ella la contracción del total de producción no
+   * actúa (analytics/totals.ts, productionTotalFactor)
+   */
+  mt: boolean;
   /** fuentes: Elo solo, fuente de goles sola (DC o Elo→goles) y mercado sin margen (si hay cuotas) */
   ep: [number, number, number];
   gp: [number, number, number];
@@ -560,6 +565,7 @@ export function runVariant(variant: ModelVariant, data: EvalData, opts: RunOptio
       lh: wf.lambdaHome,
       la: wf.lambdaAway,
       mk: !!wf.sources.market,
+      mt: wf.sources.marketOver25 !== undefined,
       ep: [wf.sources.elo.home, wf.sources.elo.draw, wf.sources.elo.away],
       gp: tri((wf.sources.dc ?? wf.sources.eloGoals)!),
       ...(wf.sources.market ? { mp: tri(wf.sources.market) } : {}),
@@ -621,8 +627,11 @@ export function runVariant(variant: ModelVariant, data: EvalData, opts: RunOptio
 export const CACHE_DIR = path.join(ROOT_DIR, '.cache', 'eval');
 
 interface BaselineCacheFile {
-  /** 4: ventana prev (temporadas pasadas), faltas/tiros/tiros a puerta, líneas por equipo y props de jugadores */
-  version: 4;
+  /**
+   * 4: ventana prev (temporadas pasadas), faltas/tiros/tiros a puerta, líneas por equipo y props de jugadores;
+   * 5: PredRow.mt (línea de goles de la casa)
+   */
+  version: 5;
   key: string;
   rows: PredRow[];
   dc: DcCache;
@@ -646,7 +655,7 @@ export function runBaseline(data: EvalData, opts: { infos?: Map<string, MatchInf
     const t0 = performance.now();
     try {
       const c = JSON.parse(fs.readFileSync(file, 'utf8')) as BaselineCacheFile;
-      if (c.version === 4) {
+      if (c.version === 5) {
         // contexto ligero (índices y modelos actuales) para reutilizar en las variantes
         const ctx = createContext({ stores: data.stores, configs: data.configs, now: data.now, pastSeasonsFrom: PAST_SEASONS_FROM });
         return { variant, rows: new Map(c.rows.map((r) => [r.id, r])), ctx, dc: c.dc, seconds: (performance.now() - t0) / 1000, fromCache: true };
@@ -660,7 +669,7 @@ export function runBaseline(data: EvalData, opts: { infos?: Map<string, MatchInf
     fs.mkdirSync(path.dirname(file), { recursive: true });
     // las cachés viejas de la línea base se borran (cambian con cada descarga o cambio del núcleo)
     for (const f of fs.readdirSync(path.dirname(file))) if (f.startsWith('baseline-') && path.join(path.dirname(file), f) !== file) fs.rmSync(path.join(path.dirname(file), f), { force: true });
-    const out: BaselineCacheFile = { version: 4, key: path.basename(file), rows: [...run.rows.values()], dc: run.dc! };
+    const out: BaselineCacheFile = { version: 5, key: path.basename(file), rows: [...run.rows.values()], dc: run.dc! };
     fs.writeFileSync(file, JSON.stringify(out));
   } catch {
     // sin caché en disco: no es un error
@@ -968,6 +977,9 @@ export const SEGMENTS: { id: string; label: string; test: (i: MatchInfo, b: Pred
   { id: 'vuelta', label: 'Vuelta de eliminatoria', test: (i) => i.seg.secondLeg },
   { id: 'final-de-liga', label: 'Liga: último 25 %', test: (i) => i.seg.lateSeason },
   { id: 'falta-habitual', label: 'Falta un habitual', test: (i) => i.seg.missingRegular },
+  // donde actúa la contracción del total de producción (analytics/totals.ts, productionTotalFactor): sin línea de goles de
+  // la casa y fuera de las copas nacionales (segmento de totals.s en el autoajuste, pipeline/learning/params.ts)
+  { id: 'sin-linea-goles', label: 'Sin línea de goles (no copas)', test: (i, b) => !b.mt && i.kind !== 'cup' },
 ];
 
 export interface SegmentReport {

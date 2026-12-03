@@ -73,6 +73,7 @@ import type {
   ValueFile,
   ValuePick,
 } from '../../types/data';
+import { LEARNING_MAX_GAP_HOURS, LEARNING_PARAM_ID_RE, LEARNING_ROUTE_RE } from '../../types/data';
 import { safeImageUrl } from './safeUrl';
 import { DAILY_CATEGORIES, DAILY_CATEGORY_LABEL, inferDailyCategory, isDailyCategory } from './daily';
 import { LONGSHOT_DEFAULT_MIN_ODDS, LONGSHOT_KINDS, LONGSHOT_KIND_LABEL, isLongshotKind, oneIn } from './longshots';
@@ -1737,14 +1738,28 @@ function normHomeCombo6(x: unknown): HomeFile['combo6'] {
 // Aprendizaje (learning.json y HomeFile.learning)
 // ---------------------------------------------------------------------------
 
+/** recuentos publicados (partidos, registros): un valor absurdo no se muestra */
+const MAX_LEARNING_COUNT = 10_000_000;
 const posInt = (x: unknown): number | undefined => {
   const v = fin(x);
-  return v !== undefined && v >= 0 ? Math.round(v) : undefined;
+  return v !== undefined && v >= 0 && v <= MAX_LEARNING_COUNT ? Math.round(v) : undefined;
 };
-const nonNegNum = (x: unknown): number | undefined => {
+const nonNegNum = (x: unknown, max = Infinity): number | undefined => {
   const v = fin(x);
-  return v !== undefined && v >= 0 ? v : undefined;
+  return v !== undefined && v >= 0 && v <= max ? v : undefined;
 };
+/** número finito con |x| ≤ max (diferencias, intervalos, valores de parámetros) */
+const boundedNum = (x: unknown, max: number): number | undefined => {
+  const v = fin(x);
+  return v !== undefined && Math.abs(v) <= max ? v : undefined;
+};
+/** |Δ| de error y sus intervalos: las pérdidas publicadas (RPS, Brier, log-loss medios) están muy por debajo */
+const MAX_LEARNING_DELTA = 10;
+/** valores de los parámetros ajustables (y sus aspirantes) */
+const MAX_PARAM_VALUE = 1e6;
+/** Brier multiclase ≤ 2; log-loss medio muy por debajo de 100 */
+const MAX_SCORE = 2;
+const MAX_LOG_LOSS = 100;
 
 function normSubScore<K extends string>(x: unknown, keys: readonly K[], n: number): ({ n: number } & Record<K, number>) | undefined {
   if (!isObj(x)) return undefined;
@@ -1752,7 +1767,7 @@ function normSubScore<K extends string>(x: unknown, keys: readonly K[], n: numbe
   if (!sn || sn > n) return undefined;
   const out = { n: sn } as { n: number } & Record<K, number>;
   for (const k of keys) {
-    const v = nonNegNum(x[k]);
+    const v = nonNegNum(x[k], MAX_SCORE);
     if (v === undefined) return undefined;
     (out as Record<string, number>)[k] = v;
   }
@@ -1766,8 +1781,8 @@ export function normLearningScores(x: unknown): LearningScores | undefined {
   const accuracy = prob01(x.accuracy);
   const rps = prob01(x.rps);
   if (!n || accuracy === undefined || rps === undefined) return undefined;
-  // Brier / log-loss ausentes quedan undefined (los formateadores muestran «—»)
-  const out: LearningScores = { n, accuracy, rps, brier: nonNegNum(x.brier) as number, logLoss: nonNegNum(x.logLoss) as number };
+  // Brier / log-loss ausentes o fuera de rango quedan undefined (los formateadores muestran «—»)
+  const out: LearningScores = { n, accuracy, rps, brier: nonNegNum(x.brier, MAX_SCORE) as number, logLoss: nonNegNum(x.logLoss, MAX_LOG_LOSS) as number };
   const market = normSubScore(x.market, ['rps', 'accuracy', 'modelRps', 'modelAccuracy'] as const, n);
   if (market && market.accuracy <= 1 && market.modelAccuracy <= 1) out.market = market;
   const ou = normSubScore(x.ou25, ['brier', 'accuracy'] as const, n);
@@ -1786,15 +1801,30 @@ function normLearningWeek(w: Obj): LearningWeek | undefined {
   const week = typeof w.week === 'string' && /^\d{4}-W\d{2}$/.test(w.week) ? w.week : undefined;
   const from = dayKeyStr(w.from);
   const to = dayKeyStr(w.to);
-  return s && week && from && to ? { ...s, week, from, to } : undefined;
+  if (!s || !week || !from || !to) return undefined;
+  const out: LearningWeek = { ...s, week, from, to };
+  // semana que aún no había terminado al publicar: la página la marca «en curso»
+  if (w.partial === true) out.partial = true;
+  return out;
 }
 
-function normLearningWeeks(x: unknown): LearningWeek[] {
+/**
+ * Semanas, la más reciente PRIMERO. «En curso» (`partial`) solo puede serlo la más reciente, y solo si no había terminado
+ * en generatedAt (la misma regla que scripts/validate-data.ts: lunes + 7 días > generatedAt); en cualquier otra se
+ * descarta, para no pintar semanas pasadas huecas ni decir que la actual está en curso cuando no lo está.
+ */
+function normLearningWeeks(x: unknown, generatedAt?: number): LearningWeek[] {
   const seen = new Set<string>();
-  return list(x, normLearningWeek, 60)
+  const weeks = list(x, normLearningWeek, 60)
     .filter((w) => (seen.has(w.from) ? false : (seen.add(w.from), true)))
     .sort((a, b) => b.from.localeCompare(a.from))
     .slice(0, 26);
+  weeks.forEach((w, i) => {
+    if (!w.partial) return;
+    const end = Date.parse(`${w.from}T00:00:00Z`) + 7 * 86_400_000;
+    if (i > 0 || (generatedAt !== undefined && Number.isFinite(generatedAt) && end <= generatedAt)) delete w.partial;
+  });
+  return weeks;
 }
 
 function normLearningVersion(v: Obj): LearningVersionRow | undefined {
@@ -1810,7 +1840,7 @@ const TREND_VERDICTS = new Set(['mejora', 'empeora', 'sin cambio claro', 'sin da
 
 function normTrendWindow(x: unknown): LearningTrend['recent'] {
   const o = isObj(x) ? x : {};
-  return { from: dayKeyStr(o.from) ?? '', to: dayKeyStr(o.to) ?? '', n: posInt(o.n) ?? 0, value: fin(o.value) ?? 0 };
+  return { from: dayKeyStr(o.from) ?? '', to: dayKeyStr(o.to) ?? '', n: posInt(o.n) ?? 0, value: boundedNum(o.value, MAX_LEARNING_DELTA) ?? 0 };
 }
 
 /** Tendencia: un veredicto incoherente con su intervalo se degrada a «sin datos» (nunca se afirma una mejora dudosa). */
@@ -1825,9 +1855,9 @@ function normLearningTrend(t: Obj): LearningTrend | undefined {
     verdict: TREND_VERDICTS.has(str(t.verdict)) ? (t.verdict as LearningTrend['verdict']) : 'sin datos',
     text: sentence(t.text, 400),
   };
-  const diff = fin(t.diff);
-  const lo = fin(t.ciLow);
-  const hi = fin(t.ciHigh);
+  const diff = boundedNum(t.diff, MAX_LEARNING_DELTA);
+  const lo = boundedNum(t.ciLow, MAX_LEARNING_DELTA);
+  const hi = boundedNum(t.ciHigh, MAX_LEARNING_DELTA);
   const coherent =
     diff !== undefined &&
     lo !== undefined &&
@@ -1864,10 +1894,10 @@ function normCalibrationBins(x: unknown): LearningFile['live']['calibration']['x
 function normLearningWindow(x: unknown): LearningChallenger['select'] {
   const o = isObj(x) ? x : {};
   const out: LearningChallenger['select'] = { n: posInt(o.n) ?? 0 };
-  const d = fin(o.delta);
+  const d = boundedNum(o.delta, MAX_LEARNING_DELTA);
   if (d !== undefined) out.delta = d;
-  const lo = fin(o.ciLow);
-  const hi = fin(o.ciHigh);
+  const lo = boundedNum(o.ciLow, MAX_LEARNING_DELTA);
+  const hi = boundedNum(o.ciHigh, MAX_LEARNING_DELTA);
   if (lo !== undefined && hi !== undefined && lo <= hi) {
     out.ciLow = lo;
     out.ciHigh = hi;
@@ -1877,17 +1907,30 @@ function normLearningWindow(x: unknown): LearningChallenger['select'] {
 
 const LEARNING_DECISIONS = new Set(['adoptado', 'rechazado', 'sin datos']);
 
+/** turno de la rotación (0..3 hoy; margen por si crece) */
+const MAX_SLOT = 52;
+
+/** Id de parámetro del contrato (también ids que ya no están en el registro: rondas e historial antiguos). */
+const paramIdOf = (x: unknown): string | undefined => (typeof x === 'string' && LEARNING_PARAM_ID_RE.test(x) ? x : undefined);
+
 function normLearningChallenger(t: Obj): LearningChallenger | undefined {
-  const paramId = short(t.paramId, 60);
-  const from = fin(t.from);
-  const to = fin(t.to);
+  const paramId = paramIdOf(t.paramId);
+  const from = boundedNum(t.from, MAX_PARAM_VALUE);
+  const to = boundedNum(t.to, MAX_PARAM_VALUE);
   if (!paramId || from === undefined || to === undefined) return undefined;
   const select = normLearningWindow(t.select);
   const fresh = normLearningWindow(t.fresh);
   let decision = LEARNING_DECISIONS.has(str(t.decision)) ? (t.decision as LearningChallenger['decision']) : 'sin datos';
-  // una adopción sin la evidencia que exige la regla no se presenta como adopción
+  const worse = strList(t.worse, 30).map((w) => sentence(w, 160));
+  let reason = sentence(t.reason, 500);
+  // una adopción sin la evidencia que exige la regla (IC alto ≤ 0, confirmación ≤ 0 y sin efectos laterales) no se
+  // presenta como adopción: pasa a «rechazado», para que la evidencia diga qué falla (intervalo, confirmación o efecto
+  // lateral) y no «no había partidos suficientes»; su motivo, que hablaba de adoptar, se sustituye.
   // (IC alto ≤ 0: se publica con 5 decimales y un −0,000004 se lee 0)
-  if (decision === 'adoptado' && !(select.ciHigh !== undefined && select.ciHigh <= 0 && fresh.delta !== undefined && fresh.delta <= 0)) decision = 'sin datos';
+  if (decision === 'adoptado' && !(select.ciHigh !== undefined && select.ciHigh <= 0 && fresh.delta !== undefined && fresh.delta <= 0 && worse.length === 0)) {
+    decision = 'rechazado';
+    reason = 'la evidencia publicada no respalda la adopción';
+  }
   return {
     paramId,
     label: short(t.label, 120) || paramId,
@@ -1898,9 +1941,9 @@ function normLearningChallenger(t: Obj): LearningChallenger | undefined {
     target: sentence(t.target, 300),
     select,
     fresh,
-    worse: strList(t.worse, 30).map((w) => sentence(w, 160)),
+    worse,
     decision,
-    reason: sentence(t.reason, 500),
+    reason,
   };
 }
 
@@ -1914,22 +1957,26 @@ function normLearningRound(r: Obj): LearningRound | undefined {
     return { from: validDate(o.from) ?? '', to: validDate(o.to) ?? '', n: posInt(o.n) ?? 0 };
   };
   const tested = list(r.tested, normLearningChallenger, 40);
+  const slot = posInt(r.slot);
   return {
     id,
     at,
-    slot: posInt(r.slot) ?? 0,
+    slot: slot !== undefined && slot <= MAX_SLOT ? slot : 0,
     windows: { select: win(w.select), fresh: win(w.fresh) },
     tested,
     adopted: tested.filter((t) => t.decision === 'adoptado').map((t) => `${t.paramId}: ${t.fromText} → ${t.toText}`),
-    seconds: nonNegNum(r.seconds) ?? 0,
+    // segundos de cálculo de la ronda (como mucho un día)
+    seconds: nonNegNum(r.seconds, 86_400) ?? 0,
   };
 }
 
+
 function normLearningParam(p: Obj): LearningParam | undefined {
-  const id = short(p.id, 60);
-  const value = fin(p.value);
-  const def = fin(p.default);
+  const id = paramIdOf(p.id);
+  const value = boundedNum(p.value, MAX_PARAM_VALUE);
+  const def = boundedNum(p.default, MAX_PARAM_VALUE);
   if (!id || value === undefined || def === undefined) return undefined;
+  const slot = posInt(p.slot);
   return {
     id,
     label: short(p.label, 120) || id,
@@ -1939,9 +1986,12 @@ function normLearningParam(p: Obj): LearningParam | undefined {
     valueText: short(p.valueText, 40) || String(value),
     defaultText: short(p.defaultText, 40) || String(def),
     tuned: value !== def,
-    slot: posInt(p.slot) ?? 0,
+    slot: slot !== undefined && slot <= MAX_SLOT ? slot : 0,
   };
 }
+
+/** Horas entre publicaciones: solo valores que learning.json puede publicar (huecos de los últimos 7 días). */
+const gapHours = (x: unknown): number | undefined => nonNegNum(x, LEARNING_MAX_GAP_HOURS);
 
 function normLearning(v: Obj): LearningFile {
   const live = isObj(v.live) ? v.live : {};
@@ -1951,7 +2001,14 @@ function normLearning(v: Obj): LearningFile {
   const cal = isObj(live.calibration) ? live.calibration : {};
   const settled = posInt(live.settled) ?? 0;
   const pending = posInt(live.pending) ?? 0;
+  // archivos anteriores al contrato de anuladas no lo traen: 0 (no se recalcula nada más)
+  const voided = posInt(live.voided) ?? 0;
   const seenRound = new Set<string>();
+  const params = list(tn.params, normLearningParam, 100);
+  const paramIds = new Set(params.map((p) => p.id));
+  const median = gapHours(up.medianGapHours);
+  const max = gapHours(up.maxGapHours);
+  const gaps = median !== undefined && max !== undefined && max >= median ? { medianGapHours: median, maxGapHours: max } : {};
   const out: LearningFile = {
     ...(v as object),
     generatedAt: str(v.generatedAt),
@@ -1959,10 +2016,11 @@ function normLearning(v: Obj): LearningFile {
       kind: 'en-vivo',
       label: short(live.label, 80) || 'En vivo (registrado antes del partido)',
       since: validDate(live.since),
-      records: Math.max(posInt(live.records) ?? 0, settled + pending),
+      records: Math.max(posInt(live.records) ?? 0, settled + pending + voided),
       settled,
       pending,
-      weeks: normLearningWeeks(live.weeks),
+      voided,
+      weeks: normLearningWeeks(live.weeks, Date.parse(str(v.generatedAt))),
       byVersion: list(live.byVersion, normLearningVersion, 12),
       totals: normLearningScores(live.totals),
       last7: normLearningScores(live.last7),
@@ -1972,11 +2030,11 @@ function normLearning(v: Obj): LearningFile {
     backtest: {
       kind: 'reconstruido',
       label: short(bt.label, 80) || 'Reconstruido (backtest)',
-      weeks: normLearningWeeks(bt.weeks),
+      weeks: normLearningWeeks(bt.weeks, Date.parse(str(v.generatedAt))),
       totals: normLearningScores(bt.totals),
     },
     tuning: {
-      params: list(tn.params, normLearningParam, 100),
+      params,
       rounds: list(tn.rounds, normLearningRound, 24)
         .filter((r) => (seenRound.has(r.id) ? false : (seenRound.add(r.id), true)))
         .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
@@ -1985,15 +2043,16 @@ function normLearning(v: Obj): LearningFile {
         tn.history,
         (h) => {
           const at = validDate(h.at);
-          const from = fin(h.from);
-          const to = fin(h.to);
-          const paramId = short(h.paramId, 60);
+          const from = boundedNum(h.from, MAX_PARAM_VALUE);
+          const to = boundedNum(h.to, MAX_PARAM_VALUE);
+          const paramId = paramIdOf(h.paramId);
           return at && from !== undefined && to !== undefined && paramId ? { at, paramId, label: short(h.label, 120) || paramId, from, to, roundId: short(h.roundId, 60) } : undefined;
         },
         50,
       ),
       nextDue: validDate(tn.nextDue),
-      nextParams: strList(tn.nextParams, 20),
+      // solo parámetros del registro publicado (tuning.params): nunca un texto arbitrario
+      nextParams: strList(tn.nextParams, 20).filter((id) => paramIds.has(id)),
       rule: strList(tn.rule, 20).map((x) => sentence(x, 500)),
     },
     updates: {
@@ -2002,14 +2061,14 @@ function normLearning(v: Obj): LearningFile {
       recentBuilds: strList(up.recentBuilds, 48)
         .filter((b) => validDate(b))
         .sort((a, b) => Date.parse(b) - Date.parse(a)),
-      medianGapHours: nonNegNum(up.medianGapHours),
-      maxGapHours: nonNegNum(up.maxGapHours),
+      ...gaps,
     },
     links: list(
       v.links,
       (l) => {
-        const route = str(l.route);
-        return /^\/[a-z0-9/-]*$/.test(route) ? { label: short(l.label, 60) || route, route, description: sentence(l.description, 300) } : undefined;
+        // solo rutas de la app («/hoy»): nunca «//host/…» (React Router lo trataría como URL externa) ni otro esquema
+        const route = short(l.route, 80);
+        return LEARNING_ROUTE_RE.test(route) ? { label: short(l.label, 60) || route, route, description: sentence(l.description, 300) } : undefined;
       },
       20,
     ),
@@ -2028,7 +2087,7 @@ function normHomeLearning(x: unknown): HomeLearning | undefined {
     const n = posInt(x.live7.n);
     const accuracy = prob01(x.live7.accuracy);
     const rps = prob01(x.live7.rps);
-    if (n && n <= Math.max(settled, n) && accuracy !== undefined && rps !== undefined) {
+    if (n && n <= settled && accuracy !== undefined && rps !== undefined) {
       out.live7 = { n, accuracy, rps };
       const mn = posInt(x.live7.marketN);
       const ma = prob01(x.live7.marketAccuracy);
@@ -2040,7 +2099,7 @@ function normHomeLearning(x: unknown): HomeLearning | undefined {
     const id = short(x.lastRound.id, 60);
     const at = validDate(x.lastRound.at);
     if (id && at) {
-      const tested = posInt(x.lastRound.tested) ?? 0;
+      const tested = Math.min(posInt(x.lastRound.tested) ?? 0, 100);
       out.lastRound = { id, at, adopted: Math.min(posInt(x.lastRound.adopted) ?? 0, tested), tested, text: sentence(x.lastRound.text, 300) || id };
     }
   }

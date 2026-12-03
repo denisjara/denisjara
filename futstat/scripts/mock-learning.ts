@@ -1,8 +1,13 @@
 /**
  * learning.json de prueba (public/mock-data): registro en vivo sintético pero coherente (marcadores simulados con
- * Poisson, cuotas con margen, partidos pendientes), backtest reconstruido por semanas, dos rondas de autoajuste (una
- * con una adopción y otra sin ninguna) y builds casi horarios con algún hueco. Se construye con las MISMAS funciones
- * que el build (pipeline/learning/publish.ts), así que pasa el validador igual que la salida real.
+ * Poisson, cuotas con margen, partidos pendientes), backtest reconstruido por semanas, tres rondas de autoajuste y builds
+ * casi horarios con algún hueco. Se construye con las MISMAS funciones que el build (pipeline/learning/publish.ts), así
+ * que pasa el validador igual que la salida real. Cubre a propósito los casos límite del contrato:
+ *  - predicciones ANULADAS: cerradas (aplazado, cancelado, reprogramado) y sin resultado 7+ días después del inicio;
+ *  - la semana en curso (`partial`), porque `now` cae a mitad de semana;
+ *  - un parámetro que ya no está en el registro (MOCK_REMOVED_PARAM) en una ronda antigua y en el historial;
+ *  - un aspirante con mejora significativa en su objetivo pero vetado por empeorar otra métrica (r-mock-1);
+ *  - rondas con una adopción (r-mock-2), sin ninguna (r-mock-1) y con la del parámetro retirado (r-mock-0).
  *
  * `empty: true` reproduce el arranque: registro vacío, sin rondas y solo con el backtest.
  */
@@ -10,7 +15,7 @@ import type { LearningFile } from '../src/types/data';
 import { mulberry32, outcomeProbs, overUnder, poissonPmf, samplePoisson, scoreMatrix } from '../src/lib/models';
 import { TUNABLE_PARAMS, type ParamsFile } from '../pipeline/learning/params';
 import type { TuningRound } from '../pipeline/learning/autotune';
-import { LEDGER_STAT_LINES, type LedgerRecord } from '../pipeline/learning/ledger';
+import { LEDGER_STAT_LINES, RESCHEDULED_REASON, type LedgerRecord } from '../pipeline/learning/ledger';
 import { buildLearningFile } from '../pipeline/learning/publish';
 import type { ScoredItem } from '../pipeline/learning/track';
 
@@ -81,14 +86,42 @@ function recordOf(id: string, m: SynthMatch, version: string, now: number, settl
   return rec;
 }
 
-function round(id: string, at: number, slot: number, adopt: boolean): TuningRound {
+/** Parámetro que estuvo en el registro y ya no está (probado en r-mock-0 y en el historial; su etiqueta es el id). */
+export const MOCK_REMOVED_PARAM = 'props.minutesN';
+
+interface RoundOpts {
+  /** adopta el primer aspirante (al alza) del primer parámetro de la ronda */
+  adopt?: boolean;
+  /** el primer aspirante (al alza) del primer parámetro mejora su objetivo, pero empeora otra métrica: rechazado */
+  veto?: boolean;
+  /** añade (y adopta) un aspirante de MOCK_REMOVED_PARAM, retirado después del registro */
+  removed?: { from: number; to: number };
+}
+
+function round(id: string, at: number, slot: number, opts: RoundOpts = {}): TuningRound {
   const params = TUNABLE_PARAMS.filter((p) => p.slot === slot);
   const tested: TuningRound['tested'] = [];
   for (const p of params) {
     const i = p.grid.indexOf(p.codeDefault);
     for (const to of [p.grid[i - 1], p.grid[i + 1]].filter((x): x is number => x !== undefined)) {
-      const good = adopt && p === params[0] && to === p.grid[i + 1];
+      const first = p === params[0] && to === p.grid[i + 1];
+      const good = !!opts.adopt && first;
+      const vetoed = !!opts.veto && first;
       const noData = p.segment !== undefined;
+      if (vetoed && !noData) {
+        tested.push({
+          paramId: p.id,
+          from: p.codeDefault,
+          to,
+          target: p.target.join(' + '),
+          select: { delta: -0.00036, ciLow: -0.00058, ciHigh: -0.00014, n: 1488, ciHighAdj: -0.00003, adjQ: 0.995 },
+          fresh: { delta: -0.00021, ciLow: -0.0008, ciHigh: 0.00038, n: 231 },
+          worse: ['Goleador Brier (selección)'],
+          decision: 'rechazado',
+          reason: 'empeora significativamente: Goleador Brier (selección)',
+        });
+        continue;
+      }
       tested.push({
         paramId: p.id,
         from: p.codeDefault,
@@ -106,6 +139,19 @@ function round(id: string, at: number, slot: number, adopt: boolean): TuningRoun
       });
     }
   }
+  if (opts.removed) {
+    tested.push({
+      paramId: MOCK_REMOVED_PARAM,
+      from: opts.removed.from,
+      to: opts.removed.to,
+      target: 'Goleador Brier',
+      select: { delta: -0.00052, ciLow: -0.00079, ciHigh: -0.00027, n: 1402, ciHighAdj: -0.00011, adjQ: 0.995 },
+      fresh: { delta: -0.00018, ciLow: -0.0007, ciHigh: 0.00031, n: 219 },
+      worse: [],
+      decision: 'adoptado',
+      reason: 'selección Δ -0.00052 [-0.00079; -0.00027], fresca Δ -0.00018, nada significativamente peor',
+    });
+  }
   const adopted = tested.filter((t) => t.decision === 'adoptado').map((t) => `${t.paramId}: ${t.from} → ${t.to}`);
   const iso = (x: number) => new Date(x).toISOString();
   return {
@@ -113,7 +159,7 @@ function round(id: string, at: number, slot: number, adopt: boolean): TuningRoun
     at: iso(at),
     windows: { select: { from: iso(at - 63 * DAY), to: iso(at - 7 * DAY), n: 1513 }, fresh: { from: iso(at - 7 * DAY), to: iso(at), n: 237 } },
     slot,
-    params: params.map((p) => p.id),
+    params: [...params.map((p) => p.id), ...(opts.removed ? [MOCK_REMOVED_PARAM] : [])],
     champion: {},
     tested,
     adopted,
@@ -127,7 +173,7 @@ export function mockLearningFile(now: Date, opts: { empty?: boolean; seed?: numb
   const t = now.getTime();
   const records: LedgerRecord[] = [];
   let id = 900000;
-  const roundAt = [t - 9 * DAY - 5 * H, t - 2 * DAY - 3 * H];
+  const roundAt = [t - 16 * DAY - 4 * H, t - 9 * DAY - 5 * H, t - 2 * DAY - 3 * H];
   if (!opts.empty) {
     // 5 semanas de registro en vivo (~10 partidos al día) + pendientes de los próximos 6 días
     for (let d = 35; d >= -6; d--) {
@@ -135,10 +181,23 @@ export function mockLearningFile(now: Date, opts: { empty?: boolean; seed?: numb
       for (let k = 0; k < perDay; k++) {
         const kt = Math.floor((t - d * DAY + (k - perDay / 2) * 1.3 * H) / 60_000) * 60_000;
         const m = synth(rng, kt);
-        const version = kt < roundAt[1] ? 'a1b2c3d+base' : 'e4f5a6b+3f2c1d0e';
+        const version = kt < roundAt[2] ? 'a1b2c3d+base' : 'e4f5a6b+3f2c1d0e';
         records.push(recordOf(String(id++), m, version, t, kt + 2 * H < t));
       }
     }
+    // anuladas (no cuentan en ninguna métrica). Con otro generador para no cambiar el resto del mock.
+    const vr = mulberry32((opts.seed ?? 20261203) + 1);
+    const voided = (daysAgo: number, closed?: { afterKickoffH: number; reason: string }) => {
+      const kt = Math.floor((t - daysAgo * DAY) / 60_000) * 60_000;
+      const rec = recordOf(String(id++), synth(vr, kt), 'a1b2c3d+base', t, false);
+      if (closed) rec.closed = { at: new Date(kt + closed.afterKickoffH * H).toISOString(), reason: closed.reason };
+      records.push(rec);
+    };
+    voided(12, { afterKickoffH: -1, reason: 'aplazado' });
+    voided(4, { afterKickoffH: -2, reason: 'cancelado' });
+    voided(20, { afterKickoffH: 5 * 24, reason: RESCHEDULED_REASON }); // se jugó 5 días después de congelarse
+    voided(10); // sin resultado 7+ días después del inicio
+    voided(15);
   }
   // backtest: 26 semanas de walk-forward
   const backtest: ScoredItem[] = [];
@@ -156,16 +215,22 @@ export function mockLearningFile(now: Date, opts: { empty?: boolean; seed?: numb
       backtest.push(item);
     }
   }
-  const log: TuningRound[] = opts.empty ? [] : [round('r-mock-1', roundAt[0], 0, false), round('r-mock-2', roundAt[1], 1, true)];
-  const adoptedRound = log[1];
-  const adoption = adoptedRound?.tested.find((x) => x.decision === 'adoptado');
+  const log: TuningRound[] = opts.empty
+    ? []
+    : [round('r-mock-0', roundAt[0], 2, { removed: { from: 6, to: 9 } }), round('r-mock-1', roundAt[1], 0, { veto: true }), round('r-mock-2', roundAt[2], 1, { adopt: true })];
+  // historial: la adopción del parámetro ya retirado (r-mock-0) y la de r-mock-2; las sobrescrituras activas son solo
+  // las de parámetros que siguen en el registro
+  const history: ParamsFile['history'] = log.flatMap((r) =>
+    r.tested.filter((x) => x.decision === 'adoptado').map((x) => ({ at: r.at, paramId: x.paramId, from: x.from, to: x.to, roundId: r.id })),
+  );
+  const registry = new Set(TUNABLE_PARAMS.map((p) => p.id));
   const params: ParamsFile | null = opts.empty
     ? null
     : {
         version: 1,
-        updatedAt: adoptedRound.at,
-        overrides: adoption ? { [adoption.paramId]: adoption.to } : {},
-        history: adoption ? [{ at: adoptedRound.at, paramId: adoption.paramId, from: adoption.from, to: adoption.to, roundId: adoptedRound.id }] : [],
+        updatedAt: log[log.length - 1].at,
+        overrides: Object.fromEntries(history.filter((h) => registry.has(h.paramId)).map((h) => [h.paramId, h.to])),
+        history,
       };
   const builds: string[] = [];
   if (!opts.empty) {

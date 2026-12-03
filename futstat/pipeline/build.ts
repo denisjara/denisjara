@@ -16,6 +16,11 @@
  *                (sin --only, --fast ni --variant) hacia la salida por defecto, o si se indica --ledger-dir
  *   --no-ledger  no escribe el registro en vivo (lo lee igualmente para learning.json)
  *
+ *   Reloj: con un --now a más de 15 min del reloj del sistema (pasado o futuro) el registro en vivo solo se LEE, salvo
+ *   con un --ledger-dir distinto de data-store/ledger (un registro aparte para pruebas). Así un build de depuración con
+ *   una fecha futura no congela predicciones antes de tiempo ni deja en builds.json marcas que bloqueen los builds reales,
+ *   y uno con una fecha pasada no reescribe el historial. Las marcas futuras que ya hubiera en builds.json se ignoran.
+ *
  * Seguridad del equipo: --out solo acepta un directorio inexistente, vacío o con una salida anterior de FutStat (nunca
  * borra contenido ajeno) y un cerrojo impide dos builds a la vez sobre la misma salida.
  *
@@ -46,7 +51,7 @@ import { loadAllStores } from './store';
 import { applyParamsFile, LEARNING_DIR } from './learning/params';
 import { activeOverrides } from './learning/overrides';
 import { readState } from './learning/autotune';
-import { LEDGER_DIR, LedgerSession, ledgerSummaryLine, type LedgerSummary, type PersistReport } from './learning/ledger';
+import { LEDGER_CLOCK_TOLERANCE_MS, LEDGER_DIR, LedgerSession, ledgerSummaryLine, type LedgerSummary, type PersistReport } from './learning/ledger';
 import { backtestItems, buildLearningFile, homeLearning, type TuningState } from './learning/publish';
 import { computeWalkForward, createContext, type BuildOptions } from './publish/context';
 import { buildCompetition } from './publish/competition';
@@ -113,6 +118,13 @@ export interface RunBuildOptions extends BuildOptions {
     writeLedger?: boolean;
     /** directorio del estado del autoajuste (data-store/learning) */
     stateDir?: string;
+    /**
+     * escribir el registro aunque `now` esté lejos del reloj del sistema (solo un registro aparte o tests); por defecto
+     * no: ese build solo lee el registro
+     */
+    allowClockSkew?: boolean;
+    /** reloj del sistema (ms) al empezar el build; por defecto Date.now() al entrar en runBuild (los tests lo fijan) */
+    wallNow?: number;
   };
 }
 
@@ -170,6 +182,8 @@ export function runBuild(opts: RunBuildOptions): BuildReport {
 }
 
 function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string) => void): BuildReport {
+  // reloj del sistema al EMPEZAR: el ajuste de modelos puede tardar minutos y no debe contar como desfase de --now
+  const wallNow = opts.learning?.wallNow ?? Date.now();
   const timer = new PhaseTimer(log);
   const ctx = createContext({ ...opts, log });
   timer.lap(
@@ -216,7 +230,13 @@ function runBuildLocked(opts: RunBuildOptions, outDir: string, log: (msg: string
 
   // registro en vivo: se carga ahora; las fichas publicadas se anotan al escribirlas y se persiste tras publicar
   const ledger = new LedgerSession(
-    { dir: opts.learning?.ledgerDir ?? '', write: !!opts.learning?.ledgerDir && !!opts.learning?.writeLedger, log },
+    {
+      dir: opts.learning?.ledgerDir ?? '',
+      write: !!opts.learning?.ledgerDir && !!opts.learning?.writeLedger,
+      log,
+      wallNow,
+      allowClockSkew: !!opts.learning?.allowClockSkew,
+    },
     new Date(ctx.now),
   );
   const tuningState: TuningState = opts.learning?.stateDir ? readState(opts.learning.stateDir) : { params: null, log: [] };
@@ -419,7 +439,8 @@ export async function main(args: string[]): Promise<number> {
     .filter(Boolean);
   const fast = argValue(args, 'fast') !== undefined;
   const nowArg = argValue(args, 'now');
-  const now = nowArg ? new Date(nowArg) : new Date();
+  const wallNow = Date.now();
+  const now = nowArg ? new Date(nowArg) : new Date(wallNow);
   if (Number.isNaN(now.getTime())) throw new Error(`--now inválido: ${nowArg}`);
   const outDir = path.resolve(argValue(args, 'out') || OUTPUT_DIR);
   const noSanity = argValue(args, 'no-sanity') !== undefined;
@@ -460,11 +481,27 @@ export async function main(args: string[]): Promise<number> {
       };
   // registro en vivo: se escribe solo en un build de producción completo hacia la salida por defecto (o con --ledger-dir)
   const ledgerDir = ledgerDirArg ? path.resolve(ledgerDirArg) : LEDGER_DIR;
-  const writeLedger = !noLedger && !variant && !only && !fast && (!!ledgerDirArg || outDir === path.resolve(OUTPUT_DIR));
-  if (!writeLedger) console.log(`  registro en vivo: solo lectura (${noLedger ? '--no-ledger' : variant ? 'variante' : only ? '--only' : fast ? '--fast' : 'salida distinta de la de producción; usa --ledger-dir'})`);
+  // un registro aparte (--ledger-dir distinto del de producción) admite cualquier --now; el de producción, solo el reloj real
+  const separateLedger = !!ledgerDirArg && ledgerDir !== path.resolve(LEDGER_DIR);
+  const clockSkew = Math.abs(now.getTime() - wallNow) > LEDGER_CLOCK_TOLERANCE_MS;
+  const writeLedger = !noLedger && !variant && !only && !fast && (!!ledgerDirArg || outDir === path.resolve(OUTPUT_DIR)) && (!clockSkew || separateLedger);
+  if (!writeLedger) {
+    const why = noLedger
+      ? '--no-ledger'
+      : variant
+        ? 'variante'
+        : only
+          ? '--only'
+          : fast
+            ? '--fast'
+            : !(ledgerDirArg || outDir === path.resolve(OUTPUT_DIR))
+              ? 'salida distinta de la de producción; usa --ledger-dir'
+              : `--now a más de ${LEDGER_CLOCK_TOLERANCE_MS / 60_000} min del reloj del sistema; para escribir un registro aparte, --ledger-dir=<otro directorio>`;
+    console.log(`  registro en vivo: solo lectura (${why})`);
+  }
   let r: BuildReport;
   try {
-    r = runBuild({ stores, configs: COMPETITIONS, now, only, fast, outDir, validate, variant, learning: { ledgerDir, writeLedger, stateDir: LEARNING_DIR } });
+    r = runBuild({ stores, configs: COMPETITIONS, now, only, fast, outDir, validate, variant, learning: { ledgerDir, writeLedger, stateDir: LEARNING_DIR, allowClockSkew: separateLedger, wallNow } });
   } catch (e) {
     if (e instanceof PublishRejectedError) {
       console.error(`\n✗ ${e.message}.`);

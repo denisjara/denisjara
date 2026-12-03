@@ -17,18 +17,36 @@
  *    reconstruida con los eventos de gol; si no cuadran, no se liquida), córners, tarjetas, faltas, tiros y tiros a
  *    puerta solo sin prórroga. Una liquidación nunca se sobrescribe; solo se completan después estadísticas que
  *    faltaban (ESPN publica a veces el resumen del partido más tarde que el marcador).
- *  - Reloj hacia atrás (un build con --now anterior al último build registrado): el registro se lee pero NO se escribe.
+ *  - ANULADOS (no entran en ninguna métrica; cada registro es exactamente uno de: liquidado, pendiente o anulado):
+ *      a) un registro `closed` (dejó de estar programado antes del inicio) NUNCA se liquida, aunque el partido se juegue
+ *         después con el mismo id;
+ *      b) si cuando llega el resultado el inicio del partido en el almacén está a más de
+ *         LEDGER_RESCHEDULE_TOLERANCE_HOURS horas del inicio congelado (reprogramado después de congelarse, p. ej.
+ *         movido más allá del horizonte mientras seguía «programado»), se marca `closed = { at, reason: 'reprogramado' }`
+ *         y no se liquida; y si la última actualización del registro es del inicio REAL del partido o posterior (empezó
+ *         antes del inicio congelado sin que el almacén lo reflejara a tiempo: un build lo vio «programado» ya en juego),
+ *         se marca `closed = { at, reason: LATE_RECORD_REASON }` y no se liquida (nada registrado después del inicio
+ *         cuenta, también cuando el partido empezó antes de lo anunciado);
+ *      c) un registro sin resultado LEDGER_VOID_AFTER_DAYS días después de su inicio se PUBLICA como anulado (no se
+ *         escribe nada: si el resultado llega después y no aplica b, se liquida con normalidad). Ver outcomeOf.
+ *  - Reloj: un build con fecha anterior al último build registrado, o (salvo allowClockSkew: registro aparte con
+ *    --ledger-dir, tests) a más de LEDGER_CLOCK_TOLERANCE_MS del reloj del sistema, lee el registro pero NO lo escribe.
+ *    Así un --now en el pasado no anota «predicciones» con el almacén de hoy (partidos ya jugados vueltos a «programado»
+ *    y cuotas posteriores) y un --now en el futuro no deja el registro en solo lectura hasta que el reloj lo alcance. Las
+ *    marcas de builds.json y los recordedAt posteriores al reloj del sistema se ignoran al decidirlo.
  *
  * Escritura atómica por archivo (temporal + fsync + rename, como store.ts) y SOLO después de publicar con éxito: si la
  * validación rechaza el build, nada de lo que no se publicó entra en el registro. Un mes ilegible no se toca nunca
- * (se avisa y sus partidos no se registran). Retención: LEDGER_RETENTION_DAYS días por fecha de inicio.
- * data-store/ledger/builds.json guarda los instantes de los últimos builds que escribieron el registro (cadencia real
- * de las actualizaciones).
+ * (se avisa y sus partidos no se registran). Las entradas de un mes legible con forma inválida (o en el mes equivocado,
+ * o repetidas) se ignoran con un aviso pero se CONSERVAN tal cual al reescribir el mes, y sus partidos no se registran:
+ * el registro no se puede regenerar, así que nunca se borra historia por un cambio de validación o una edición a mano.
+ * Retención: LEDGER_RETENTION_DAYS días por fecha de inicio. data-store/ledger/builds.json guarda los instantes de los
+ * últimos builds que escribieron el registro (cadencia real de las actualizaciones).
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { MatchFile, OddsSnapshot, StatProjection } from '../../src/types/data';
+import { LEARNING_VERSION_RE, type MatchFile, type OddsSnapshot, type StatProjection } from '../../src/types/data';
 import { STORE_DIR } from '../config';
 import type { MatchRecord, PlayerLine } from '../types';
 import { settleDataOf } from '../analytics/settle';
@@ -42,6 +60,16 @@ export const LEDGER_DIR = path.join(STORE_DIR, 'ledger');
 export const LEDGER_HORIZON_DAYS = 7;
 /** registros con inicio anterior a ahora − N días se eliminan */
 export const LEDGER_RETENTION_DAYS = 400;
+/** un partido terminado a más de N horas del inicio congelado se anula («reprogramado») en vez de liquidarse */
+export const LEDGER_RESCHEDULE_TOLERANCE_HOURS = 6;
+/** un registro sin resultado N días después de su inicio se publica como anulado (no se persiste) */
+export const LEDGER_VOID_AFTER_DAYS = 7;
+/** desfase máximo entre la fecha del build y el reloj del sistema para escribir el registro (salvo allowClockSkew) */
+export const LEDGER_CLOCK_TOLERANCE_MS = 15 * 60_000;
+/** motivo de cierre de un registro reprogramado después de congelarse */
+export const RESCHEDULED_REASON = 'reprogramado';
+/** motivo de cierre de un registro cuya última actualización es del inicio real del partido o posterior */
+export const LATE_RECORD_REASON = 'registrado después del inicio real';
 /** líneas de goles registradas (más de) */
 export const LEDGER_GOAL_LINES = [1.5, 2.5, 3.5] as const;
 /** líneas de los totales de estadísticas: las del banco de pruebas (pipeline/experiments/bench.ts) */
@@ -67,6 +95,7 @@ export const BUILDS_FILE = 'builds.json';
 export const MAX_BUILDS = 500;
 const MONTH_FILE = /^(\d{4})-(\d{2})\.json$/;
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 
 // ---------------------------------------------------------------------------
 // Tipos
@@ -128,7 +157,10 @@ export interface LedgerRecord {
   modelVersion: string;
   pred: LedgerPrediction;
   market?: LedgerMarket;
-  /** congelado ANTES del inicio porque el partido dejó de estar programado */
+  /**
+   * anulado (nunca se liquida): congelado ANTES del inicio porque el partido dejó de estar programado (aplazado,
+   * cancelado, empezó antes de la hora prevista) o reprogramado después de congelarse (RESCHEDULED_REASON)
+   */
   closed?: { at: string; reason: string };
   result?: LedgerSettlement;
 }
@@ -295,9 +327,32 @@ export function observe(records: Map<string, LedgerRecord>, file: MatchFile, now
     pred,
   };
   const market = marketOf(m.odds);
-  if (market) rec.market = market;
+  // cuotas capturadas después de `ahora` (build con fecha en el pasado) no se conocían todavía: no se anotan
+  if (market && !(market.capturedAt && Date.parse(market.capturedAt) > nowMs)) rec.market = market;
   records.set(m.id, rec);
   return prev ? 'actualizado' : 'creado';
+}
+
+/** ¿El partido terminado empezó a más de LEDGER_RESCHEDULE_TOLERANCE_HOURS del inicio congelado del registro? */
+export function isRescheduled(recordKickoff: string, matchDate: string): boolean {
+  return !(Math.abs(Date.parse(matchDate) - Date.parse(recordKickoff)) <= LEDGER_RESCHEDULE_TOLERANCE_HOURS * HOUR_MS);
+}
+
+export type LedgerOutcome = 'liquidado' | 'pendiente' | 'anulado';
+
+/**
+ * Estado de un registro tal como se conocía en `nowMs` (un build con --now en el pasado no ve lo posterior):
+ *  - anulado: cerrado (aplazado, cancelado, empezó antes de hora, reprogramado o registrado después del inicio real),
+ *    también si un registro antiguo cerrado llegó a tener resultado; o sin resultado LEDGER_VOID_AFTER_DAYS días después del inicio (derivado);
+ *  - liquidado: con resultado a 90' conocido;
+ *  - pendiente: el resto (inicio futuro o de hace menos de LEDGER_VOID_AFTER_DAYS días).
+ */
+export function outcomeOf(r: Pick<LedgerRecord, 'kickoff' | 'closed' | 'result'>, nowMs: number): LedgerOutcome {
+  const kick = Date.parse(r.kickoff);
+  if (r.closed && Date.parse(r.closed.at) <= nowMs) return 'anulado';
+  if (r.result && Date.parse(r.result.at) <= nowMs && kick <= nowMs) return 'liquidado';
+  if (kick < nowMs - LEDGER_VOID_AFTER_DAYS * DAY_MS) return 'anulado';
+  return 'pendiente';
 }
 
 /** Datos de liquidación a 90' de un partido terminado (undefined si aún no se puede liquidar). */
@@ -321,17 +376,20 @@ export function settlementOf(m: MatchRecord, linesByMatch: ReadonlyMap<string, P
 const SETTLE_STATS = ['corners', 'cards', 'fouls', 'shots', 'sot'] as const;
 
 /**
- * Cierra (antes del inicio) los registros cuyos partidos ya no están programados y liquida los terminados.
- * Devuelve cuántos se cerraron, liquidaron y completaron.
+ * Cierra (antes del inicio) los registros cuyos partidos ya no están programados, anula los reprogramados después de
+ * congelarse y los actualizados con el partido ya empezado (inicio real anterior al congelado), y liquida los
+ * terminados. Un registro cerrado nunca se liquida. Devuelve cuántos se cerraron, se anularon al llegar el resultado
+ * (`rescheduled`: reprogramados o registrados después del inicio real), se liquidaron y se completaron.
  */
 export function closeAndSettle(
   records: Map<string, LedgerRecord>,
   matchById: ReadonlyMap<string, MatchRecord>,
   linesByMatch: ReadonlyMap<string, PlayerLine[]>,
   now: Date,
-): { closed: number; settled: number; completed: number } {
+): { closed: number; rescheduled: number; settled: number; completed: number } {
   const nowMs = now.getTime();
   let closed = 0;
+  let rescheduled = 0;
   let settled = 0;
   let completed = 0;
   for (const [id, rec] of records) {
@@ -343,7 +401,26 @@ export function closeAndSettle(
       closed++;
     }
     const cur = records.get(id)!;
+    // anulado (aplazado, cancelado, empezó antes de hora, reprogramado o registrado tarde): nunca se liquida ni se completa
+    if (cur.closed) continue;
     if (m.status !== 'finished' || !isFrozen(cur, nowMs)) continue;
+    if (isRescheduled(cur.kickoff, m.date)) {
+      // se jugó en otra fecha: la predicción congelada no corresponde a ese partido
+      if (!cur.result && nowMs >= Date.parse(cur.recordedAt)) {
+        records.set(id, { ...cur, closed: { at: now.toISOString(), reason: RESCHEDULED_REASON } });
+        rescheduled++;
+      }
+      continue;
+    }
+    // empezó ANTES del inicio congelado (dentro de la tolerancia) y el registro se actualizó con el partido ya en juego:
+    // esa predicción no es previa al partido. Se anula aunque todavía no se pueda liquidar.
+    if (!cur.result && Date.parse(cur.recordedAt) >= Date.parse(m.date)) {
+      if (nowMs >= Date.parse(cur.recordedAt)) {
+        records.set(id, { ...cur, closed: { at: now.toISOString(), reason: LATE_RECORD_REASON } });
+        rescheduled++;
+      }
+      continue;
+    }
     const s = settlementOf(m, linesByMatch, now);
     if (!s) continue;
     if (!cur.result) {
@@ -360,7 +437,7 @@ export function closeAndSettle(
       completed++;
     }
   }
-  return { closed, settled, completed };
+  return { closed, rescheduled, settled, completed };
 }
 
 /** Elimina los registros con inicio anterior a ahora − retención. */
@@ -381,11 +458,16 @@ export function prune(records: Map<string, LedgerRecord>, now: Date, retentionDa
 // ---------------------------------------------------------------------------
 
 const isoOk = (x: unknown): x is string => typeof x === 'string' && Number.isFinite(Date.parse(x));
-const probRecord = (x: unknown): boolean => !!x && typeof x === 'object' && !Array.isArray(x) && Object.values(x as object).every(isProb);
+const isObjLike = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
+const probRecord = (x: unknown): boolean => isObjLike(x) && Object.values(x).every(isProb);
+const isCount = (x: unknown): boolean => Number.isInteger(x) && (x as number) >= 0;
 
-/** Problema de forma de un registro (undefined si es válido). */
+/**
+ * Problema de forma de un registro (undefined si es válido). Las mismas reglas que exige el validador de lo publicado
+ * (p. ej. la versión «código+parámetros», LEARNING_VERSION_RE): un registro que pase aquí nunca bloquea la publicación.
+ */
 export function recordProblem(id: string, r: unknown): string | undefined {
-  if (!r || typeof r !== 'object' || Array.isArray(r)) return 'no es un objeto';
+  if (!isObjLike(r)) return 'no es un objeto';
   const x = r as Partial<LedgerRecord>;
   if (x.matchId !== id) return 'matchId no coincide con la clave';
   if (typeof x.compId !== 'string' || !x.compId) return 'compId ausente';
@@ -393,15 +475,22 @@ export function recordProblem(id: string, r: unknown): string | undefined {
   if (Date.parse(x.recordedAt) >= Date.parse(x.kickoff)) return 'registrado después del inicio';
   if (Date.parse(x.firstRecordedAt) > Date.parse(x.recordedAt)) return 'primer registro posterior al último';
   if (!Number.isInteger(x.updates) || (x.updates as number) < 1) return 'updates inválido';
-  if (typeof x.modelVersion !== 'string' || !x.modelVersion) return 'modelVersion ausente';
+  if (typeof x.modelVersion !== 'string' || !LEARNING_VERSION_RE.test(x.modelVersion)) return 'modelVersion inválida (código+parámetros)';
   const p = x.pred;
   if (!p || !Array.isArray(p.p) || p.p.length !== 3 || !p.p.every(isProb)) return 'pred.p inválido';
   if (Math.abs(p.p[0] + p.p[1] + p.p[2] - 1) > 0.02) return 'pred.p no suma 1';
   if (!Array.isArray(p.lambda) || p.lambda.length !== 2 || !p.lambda.every((v) => Number.isFinite(v) && v >= 0)) return 'pred.lambda inválido';
   if (!probRecord(p.goals) || !isProb(p.btts)) return 'pred.goals/btts inválido';
-  if (x.result) {
+  if (p.stats !== undefined) {
+    if (!isObjLike(p.stats)) return 'pred.stats inválido';
+    for (const v of Object.values(p.stats)) if (!isObjLike(v) || !Number.isFinite(v.exp) || !probRecord(v.over)) return 'pred.stats inválido';
+  }
+  if (x.market !== undefined && !isObjLike(x.market)) return 'market inválido';
+  if (x.closed !== undefined && (!isObjLike(x.closed) || !isoOk(x.closed.at) || typeof x.closed.reason !== 'string')) return 'closed inválido';
+  if (x.result !== undefined) {
     const s = x.result;
-    if (!isoOk(s.at) || !Number.isInteger(s.hg) || !Number.isInteger(s.ag) || s.hg < 0 || s.ag < 0) return 'result inválido';
+    if (!isObjLike(s) || !isoOk(s.at) || !isCount(s.hg) || !isCount(s.ag)) return 'result inválido';
+    for (const k of SETTLE_STATS) if (s[k] !== undefined && !isCount(s[k])) return `result.${k} inválido`;
   }
   return undefined;
 }
@@ -429,9 +518,13 @@ function writeAtomic(file: string, body: string): void {
   }
 }
 
-function serializeMonth(records: LedgerRecord[]): string {
+/** Cuerpo de un mes: sus registros válidos (por inicio) y, detrás y sin tocar, las entradas inválidas que ya tenía. */
+function serializeMonth(records: LedgerRecord[], invalid?: ReadonlyMap<string, unknown>): string {
   const sorted = [...records].sort((a, b) => Date.parse(a.kickoff) - Date.parse(b.kickoff) || a.matchId.localeCompare(b.matchId));
-  const file: LedgerMonthFile = { version: 1, records: Object.fromEntries(sorted.map((r) => [r.matchId, r])) };
+  const entries: [string, unknown][] = sorted.map((r) => [r.matchId, r]);
+  const ids = new Set(sorted.map((r) => r.matchId));
+  for (const [k, v] of [...(invalid ?? [])].sort(([a], [b]) => a.localeCompare(b))) if (!ids.has(k)) entries.push([k, v]);
+  const file = { version: 1, records: Object.fromEntries(entries) } as LedgerMonthFile;
   return JSON.stringify(file);
 }
 
@@ -441,7 +534,14 @@ export interface LedgerLoad {
   raw: Map<string, string>;
   /** meses ilegibles o con otra forma: nunca se escriben */
   unreadable: Set<string>;
-  /** registros descartados por forma inválida */
+  /**
+   * entradas de meses legibles que no son registros válidos de ese mes (forma inválida, inicio de otro mes o id repetido
+   * en otro mes), por mes y clave: se ignoran pero se conservan TAL CUAL al reescribir el mes
+   */
+  invalid: Map<string, Map<string, unknown>>;
+  /** ids con alguna entrada inválida: la sesión no los crea ni los actualiza (no se sabe qué se congeló) */
+  blocked: Set<string>;
+  /** entradas inválidas (suma de `invalid`) */
   dropped: number;
   builds: string[];
   warnings: string[];
@@ -449,7 +549,7 @@ export interface LedgerLoad {
 
 /** Lee todos los meses del registro. Nunca lanza. */
 export function loadLedger(dir: string = LEDGER_DIR): LedgerLoad {
-  const out: LedgerLoad = { records: new Map(), raw: new Map(), unreadable: new Set(), dropped: 0, builds: [], warnings: [] };
+  const out: LedgerLoad = { records: new Map(), raw: new Map(), unreadable: new Set(), invalid: new Map(), blocked: new Set(), dropped: 0, builds: [], warnings: [] };
   let names: string[] = [];
   try {
     names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
@@ -474,20 +574,25 @@ export function loadLedger(dir: string = LEDGER_DIR): LedgerLoad {
     const pf = parsed as Partial<LedgerMonthFile> | null;
     if (!pf || pf.version !== 1 || !pf.records || typeof pf.records !== 'object' || Array.isArray(pf.records)) {
       out.unreadable.add(month);
-      out.warnings.push(`${f}: forma inesperada: no se modifica`);
+      out.warnings.push(`${f}: forma inesperada: no se modifica y sus partidos no se registran`);
       continue;
     }
     out.raw.set(month, body);
+    const bad: string[] = [];
     for (const [id, r] of Object.entries(pf.records)) {
-      const problem = recordProblem(id, r);
-      if (problem || monthOf((r as LedgerRecord).kickoff) !== month) {
+      const problem = recordProblem(id, r) ?? (monthOf((r as LedgerRecord).kickoff) !== month ? 'inicio de otro mes' : out.records.has(id) ? 'id repetido en otro mes' : undefined);
+      if (problem) {
+        (out.invalid.get(month) ?? out.invalid.set(month, new Map()).get(month)!).set(id, r);
+        out.blocked.add(id);
         out.dropped++;
+        if (bad.length < 3) bad.push(`${id}: ${problem}`);
         continue;
       }
       out.records.set(id, r as LedgerRecord);
     }
+    const nBad = out.invalid.get(month)?.size ?? 0;
+    if (nBad) out.warnings.push(`${f}: ${nBad} ${nBad === 1 ? 'entrada inválida se ignora' : 'entradas inválidas se ignoran'} y se conserva${nBad === 1 ? '' : 'n'} sin tocar (${bad.join('; ')})`);
   }
-  if (out.dropped) out.warnings.push(`${out.dropped} registros con forma inválida ignorados`);
   out.builds = readBuilds(dir);
   return out;
 }
@@ -518,7 +623,8 @@ export interface PersistReport {
 }
 
 /**
- * Escribe los meses que han cambiado (y elimina los que se han quedado vacíos). Nunca toca un mes ilegible.
+ * Escribe los meses que han cambiado (conservando sus entradas inválidas tal cual) y elimina los que se han quedado sin
+ * ningún registro ni entrada (retención). Nunca toca un mes ilegible.
  */
 export function persistLedger(dir: string, load: LedgerLoad, records: Map<string, LedgerRecord>, builds: string[]): PersistReport {
   const rep: PersistReport = { written: [], removed: [], skipped: [], bytes: 0 };
@@ -535,14 +641,15 @@ export function persistLedger(dir: string, load: LedgerLoad, records: Map<string
       continue;
     }
     const list = byMonth.get(month) ?? [];
-    if (!list.length) {
+    const invalid = load.invalid.get(month);
+    if (!list.length && !invalid?.size) {
       if (load.raw.has(month)) {
         fs.rmSync(file, { force: true });
         rep.removed.push(month);
       }
       continue;
     }
-    const body = serializeMonth(list);
+    const body = serializeMonth(list, invalid);
     rep.bytes += Buffer.byteLength(body);
     if (load.raw.get(month) === body) continue;
     writeAtomic(file, body);
@@ -561,6 +668,13 @@ export interface LedgerSessionOptions {
   /** false: solo lectura (variantes, --only, --fast, tests) */
   write: boolean;
   log?: (m: string) => void;
+  /** reloj del sistema (ms) al empezar el build; por defecto Date.now() (los tests lo fijan) */
+  wallNow?: number;
+  /**
+   * escribir aunque la fecha del build esté a más de LEDGER_CLOCK_TOLERANCE_MS del reloj del sistema: solo para un
+   * registro aparte (--ledger-dir) o tests. Sin esto, ese build solo lee el registro.
+   */
+  allowClockSkew?: boolean;
 }
 
 export interface LedgerSummary {
@@ -568,6 +682,9 @@ export interface LedgerSummary {
   updated: number;
   frozen: number;
   closed: number;
+  /** anulados al llegar el resultado: el partido se jugó en otra fecha (reprogramado tras congelarse) o el registro se
+   *  actualizó con el partido ya empezado (inicio real anterior al congelado) */
+  rescheduled: number;
   settled: number;
   completed: number;
   pruned: number;
@@ -586,7 +703,7 @@ export class LedgerSession {
   private readonly load: LedgerLoad;
   private readonly log: (m: string) => void;
   private readonly readOnlyReason?: string;
-  private readonly counts = { created: 0, updated: 0, frozen: 0, closed: 0, settled: 0, completed: 0, pruned: 0 };
+  private readonly counts = { created: 0, updated: 0, frozen: 0, closed: 0, rescheduled: 0, settled: 0, completed: 0, pruned: 0 };
 
   constructor(opts: LedgerSessionOptions, now: Date, version: string = modelVersionOf()) {
     this.dir = opts.dir;
@@ -596,14 +713,31 @@ export class LedgerSession {
     this.load = loadLedger(opts.dir);
     for (const w of this.load.warnings) this.log(`  aviso registro en vivo: ${w}`);
     this.records = new Map(this.load.records);
-    const lastBuild = this.load.builds.length ? Date.parse(this.load.builds[this.load.builds.length - 1]) : -Infinity;
+    const nowMs = now.getTime();
+    const wall = opts.wallNow ?? Date.now();
+    const iso = (t: number) => new Date(t).toISOString();
+    // marcas posteriores al reloj del sistema (un build anterior con una fecha futura) no cuentan para decidir si se
+    // puede escribir; los builds futuros desaparecen de builds.json en la siguiente escritura
+    const limit = (opts.allowClockSkew ? Math.max(nowMs, wall) : wall) + LEDGER_CLOCK_TOLERANCE_MS;
+    const builds = this.load.builds.filter((b) => Date.parse(b) <= limit);
+    if (builds.length < this.load.builds.length) this.log(`  aviso registro en vivo: ${this.load.builds.length - builds.length} builds de builds.json con fecha posterior al reloj del sistema se ignoran`);
     let lastRecorded = -Infinity;
-    for (const r of this.records.values()) lastRecorded = Math.max(lastRecorded, Date.parse(r.recordedAt));
-    if (!opts.write) this.readOnlyReason = 'solo lectura';
-    else if (now.getTime() < Math.max(lastBuild, lastRecorded)) {
-      this.readOnlyReason = `--now (${now.toISOString()}) anterior al último build registrado: el registro no se modifica`;
+    let future = 0;
+    for (const r of this.records.values()) {
+      const t = Date.parse(r.recordedAt);
+      if (t > limit) future++;
+      else lastRecorded = Math.max(lastRecorded, t);
     }
-    this.builds = this.readOnlyReason ? [...this.load.builds] : nextBuilds(this.load.builds, now);
+    if (future) this.log(`  aviso registro en vivo: ${future} registros anotados con fecha posterior al reloj del sistema (no se modifican hasta su inicio)`);
+    const lastBuild = builds.length ? Date.parse(builds[builds.length - 1]) : -Infinity;
+    const last = Math.max(lastBuild, lastRecorded);
+    if (!opts.write) this.readOnlyReason = 'solo lectura';
+    else if (!opts.allowClockSkew && Math.abs(nowMs - wall) > LEDGER_CLOCK_TOLERANCE_MS) {
+      this.readOnlyReason = `fecha del build (${now.toISOString()}) lejos del reloj del sistema (${iso(wall)}): el registro no se modifica (para escribir uno aparte, --ledger-dir)`;
+    } else if (nowMs < last) {
+      this.readOnlyReason = `fecha del build (${now.toISOString()}) anterior al último build registrado (${iso(last)}): el registro no se modifica`;
+    }
+    this.builds = this.readOnlyReason ? builds : nextBuilds(builds, now);
   }
 
   get writable(): boolean {
@@ -613,6 +747,8 @@ export class LedgerSession {
   /** Ficha publicada de un partido. */
   observe(file: MatchFile): void {
     if (!this.writable) return;
+    // un id con alguna entrada inválida conservada en el registro no se toca (no se sabe qué quedó congelado)
+    if (this.load.blocked.has(file.match.id)) return;
     const month = Number.isFinite(Date.parse(file.match.date)) ? monthOf(file.match.date) : '';
     if (this.load.unreadable.has(month)) return;
     const prevMonth = this.records.get(file.match.id);
@@ -623,11 +759,12 @@ export class LedgerSession {
     else if (r === 'congelado') this.counts.frozen++;
   }
 
-  /** Cierra/liquida con el almacén y aplica la retención. */
+  /** Cierra/anula/liquida con el almacén y aplica la retención. */
   finish(ctx: Pick<BuildContext, 'matchById' | 'linesByMatch'>): void {
     if (!this.writable) return;
     const s = closeAndSettle(this.records, ctx.matchById, ctx.linesByMatch, this.now);
     this.counts.closed += s.closed;
+    this.counts.rescheduled += s.rescheduled;
     this.counts.settled += s.settled;
     this.counts.completed += s.completed;
     this.counts.pruned += prune(this.records, this.now);
@@ -648,6 +785,6 @@ export class LedgerSession {
 
 /** Línea de resumen para el log del build. */
 export function ledgerSummaryLine(s: LedgerSummary): string {
-  const base = `${s.records} registros · ${s.created} nuevos, ${s.updated} actualizados, ${s.frozen} congelados, ${s.closed} cerrados, ${s.settled} liquidados${s.completed ? `, ${s.completed} completados` : ''}${s.pruned ? `, ${s.pruned} eliminados por antigüedad` : ''}`;
+  const base = `${s.records} registros · ${s.created} nuevos, ${s.updated} actualizados, ${s.frozen} congelados, ${s.closed} cerrados, ${s.settled} liquidados${s.rescheduled ? `, ${s.rescheduled} anulados al llegar el resultado (reprogramados o registrados después del inicio real)` : ''}${s.completed ? `, ${s.completed} completados` : ''}${s.pruned ? `, ${s.pruned} eliminados por antigüedad` : ''}`;
   return s.readOnly ? `${base} (${s.readOnly})` : base;
 }

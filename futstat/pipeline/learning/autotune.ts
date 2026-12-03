@@ -33,7 +33,9 @@
  *     añade al historial de params.json y pasa a ser el campeón desde el siguiente build.
  *  Todo es determinista con los mismos datos y la misma fecha (salvo los segundos de ejecución).
  * ===================================================================================================================
- * ENMIENDA 1 (2026-12-03, tras la ronda r-2026-12-03, que no adoptó nada; sus decisiones no cambian con ella).
+ * ENMIENDA 1 (2026-12-03, escrita tras una ejecución LOCAL de prueba de la ronda r-2026-12-03 (14:22 UTC), que no
+ *   adoptó nada; la ronda r-2026-12-03 que registró la actualización automática (15:38 UTC, mismo identificador) ya se
+ *   rigió por ella).
  *   Motivo: comparaciones múltiples. Cada ronda prueba ~6 aspirantes y la fresca solo exige Δ ≤ 0 (una moneda al aire
  *   si el efecto real es nulo). Simulación placebo con datos REALES (Δ por partido de los aspirantes reales de elo.k y
  *   stats.priorN, players.rateHalfLifeDays y props.oppAgN con el signo de cada día invertido al azar ⇒ efecto
@@ -45,6 +47,28 @@
  *   típica (m = 6), cuantil 99,58 %. Se comprueba justo después del IC 95 % (punto 5, segundo «rechazado»). Con la
  *   misma simulación: P(adoptar el parámetro) = 0,3–1,0 % ⇒ ≈ 1–3 % de rondas. Una mejora real como la de
  *   stats.priorN 40 → 32 en r-2026-12-03 (z ≈ 6) sigue pasando este filtro.
+ * ===================================================================================================================
+ * ENMIENDA 2 (2026-12-03, tras la revisión del sistema desplegado; se aplica desde la ronda siguiente a r-2026-12-03,
+ * que ya estaba guardada y no adoptó nada: sus decisiones y sus campos no cambian).
+ *   a) Como mucho UNA adopción por RONDA (antes, una por parámetro). Motivo: el punto 5 adoptaba a la vez parámetros
+ *      distintos porque «actúan en partes distintas de la predicción», y no es cierto: en cada turno hay parámetros que
+ *      mueven las mismas predicciones (turno 0: stats.priorN y referee.kCards, tarjetas; turno 1: stats.halfLifeDays y
+ *      referee.kFouls, faltas; turno 2: elo.homeAdv y totals.s, goles; turno 3: players.rateHalfLifeDays,
+ *      props.oppAgN y stats.leaguePriorN, props de jugadores), y la combinación nunca se evaluaba. Regla: entre TODOS
+ *      los aspirantes de la ronda que pasan todas las comprobaciones del punto 5, se adopta el de Δ de selección más
+ *      negativo (empate: id del parámetro y valor, en orden); los demás quedan «rechazado» con ese motivo.
+ *   b) El límite corregido de la enmienda 1 se toma con el estadístico de orden por arriba: la réplica de índice
+ *      ⌈q·(R − 1)⌉ de las R ordenadas (con R = 1.000 y m = 6, la 996.ª: el «99,6 %» publicado; quedan 4 réplicas por
+ *      encima, y 0,025/6·1.000 = 4,17). Hasta ahora se tomaba ⌊q·(R − 1)⌋ (la 995.ª, el 99,5 %: algo más permisivo de
+ *      lo publicado). El IC 95 % no cambia. Las rondas nuevas guardan además `select.adjOrder` (estadístico de orden
+ *      usado, 1 = el menor); las guardadas conservan sus campos.
+ *   c) totals.s solo actúa en partidos sin línea de goles de la casa y fuera de las copas nacionales
+ *      (analytics/totals.ts, productionTotalFactor): su Δ y su n se miden solo en ese segmento («sin-linea-goles» de
+ *      bench.ts), como los parámetros del árbitro. Sin segmento, con ~1.500 partidos en la selección y ~230 en la fresca
+ *      superaba los mínimos de «sin datos» aunque solo cambiaba ~85 y ~5.
+ *   d) Aclaración del punto 3 (el código no cambia): «semana k» = semanas completas desde el lunes 29-dic-2025 00:00
+ *      UTC (lunes de la semana ISO 1 de 2026), sin reiniciar con el año; turno = k mod 4. En 2026 es la semana ISO − 1
+ *      (r-2026-12-03, semana ISO 49, fue del turno 0) y cada parámetro se revisa exactamente una vez cada 4 semanas.
  * ===================================================================================================================
  */
 import fs from 'node:fs';
@@ -68,6 +92,7 @@ import { PRODUCTION_VARIANT } from '../experiments/types';
 import { withOverrides } from './overrides';
 import {
   LEARNING_DIR,
+  PARAMS_FILE_NAME,
   PARAM_BY_ID,
   ROTATION_SLOTS,
   TUNABLE_PARAMS,
@@ -108,6 +133,15 @@ export function adjustedQuantile(m: number): number {
   return 1 - RULE.familyAlpha / Math.max(1, Math.floor(m));
 }
 
+/**
+ * Índice (desde 0) de la réplica ordenada que da el límite corregido (enmienda 2, punto b): ⌈q·(R − 1)⌉, el
+ * estadístico de orden por arriba (con R = 1.000 y m = 6, el índice 995: la 996.ª réplica). El −1e-9 evita que el
+ * redondeo binario de q·(R − 1) suba un puesto cuando el producto es entero.
+ */
+export function adjustedIndex(q: number, reps: number): number {
+  return Math.min(reps - 1, Math.max(0, Math.ceil(q * (reps - 1) - 1e-9)));
+}
+
 /** Lunes de la semana ISO 1 de 2026: origen del índice de semanas de la rotación. */
 const ROTATION_EPOCH = Date.UTC(2025, 11, 29);
 
@@ -123,8 +157,12 @@ export interface TestedChallenger {
   to: number;
   /** métricas objetivo (y segmento) en texto */
   target: string;
-  /** ciHighAdj: cuantil corregido por comparaciones múltiples (enmienda 1; ausente en rondas anteriores) */
-  select: { delta: number; ciLow: number; ciHigh: number; n: number; ciHighAdj?: number; adjQ?: number };
+  /**
+   * ciHighAdj: límite corregido por comparaciones múltiples (enmienda 1; ausente en rondas anteriores) y adjOrder: su
+   * estadístico de orden entre las réplicas, 1 = el menor (enmienda 2; ausente en rondas anteriores, que usaban
+   * ⌊adjQ·(R − 1)⌋ + 1)
+   */
+  select: { delta: number; ciLow: number; ciHigh: number; n: number; ciHighAdj?: number; adjQ?: number; adjOrder?: number };
   fresh: { delta: number; ciLow: number; ciHigh: number; n: number };
   /** métricas principales significativamente peores («Etiqueta (ventana)») */
   worse: string[];
@@ -147,16 +185,28 @@ export interface TuningRound {
   seconds: number;
 }
 
-export function readTuningLog(dir: string = LEARNING_DIR): TuningRound[] {
+/**
+ * Lee tuning-log.json con lo que se ha descartado: `problems` dice por qué el archivo NO es un registro fiel (JSON
+ * ilegible, no es una lista, rondas sin id o sin instante legible). Sin archivo: registro vacío y sin problemas.
+ */
+export function readTuningLogChecked(dir: string = LEARNING_DIR): { log: TuningRound[]; problems: string[] } {
   const f = path.join(dir, TUNING_LOG_FILE_NAME);
-  if (!fs.existsSync(f)) return [];
+  if (!fs.existsSync(f)) return { log: [], problems: [] };
+  let raw: unknown;
   try {
-    const raw: unknown = JSON.parse(fs.readFileSync(f, 'utf8'));
-    if (!Array.isArray(raw)) return [];
-    return raw.filter((r): r is TuningRound => !!r && typeof r === 'object' && typeof r.id === 'string' && Number.isFinite(Date.parse(r.at)));
-  } catch {
-    return [];
+    raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+  } catch (e) {
+    return { log: [], problems: [`${TUNING_LOG_FILE_NAME} ilegible (${e instanceof Error ? e.message : e})`] };
   }
+  if (!Array.isArray(raw)) return { log: [], problems: [`${TUNING_LOG_FILE_NAME}: no es una lista de rondas`] };
+  const log = raw.filter((r): r is TuningRound => !!r && typeof r === 'object' && typeof r.id === 'string' && Number.isFinite(Date.parse(r.at)));
+  const problems = log.length < raw.length ? [`${TUNING_LOG_FILE_NAME}: ${raw.length - log.length} de ${raw.length} rondas mal formadas (sin id o sin instante legible)`] : [];
+  return { log, problems };
+}
+
+/** Rondas legibles de tuning-log.json (el build publica las que puede; ver readTuningLogChecked). */
+export function readTuningLog(dir: string = LEARNING_DIR): TuningRound[] {
+  return readTuningLogChecked(dir).log;
 }
 
 /** Última ronda (por instante). */
@@ -219,6 +269,8 @@ export interface CompositeCI {
   n: number;
   /** cuantil `adjQ` del mismo bootstrap (enmienda 1); solo si se pide */
   ciHighAdj?: number;
+  /** estadístico de orden de ciHighAdj (1 = la réplica menor; enmienda 2); solo si hay réplicas */
+  adjOrder?: number;
 }
 
 /**
@@ -268,9 +320,15 @@ export function compositeCI(perKey: readonly (readonly MetricItem[])[], reps: nu
     res.push(m ? tot / m : 0);
   }
   res.sort((a, b) => a - b);
+  // IC 95 %: como bootstrapByDay del banco (⌊p·(R − 1)⌋)
   const q = (p: number) => res[Math.min(res.length - 1, Math.max(0, Math.floor(p * (res.length - 1))))];
   const out: CompositeCI = { delta: point, ciLow: q(0.025), ciHigh: q(0.975), n };
-  if (adjQ !== undefined) out.ciHighAdj = q(Math.max(0.975, adjQ));
+  if (adjQ !== undefined) {
+    // límite corregido (enmienda 1) con el estadístico de orden por arriba (enmienda 2, punto b)
+    const i = adjustedIndex(Math.max(0.975, adjQ), res.length);
+    out.ciHighAdj = res[i];
+    out.adjOrder = i + 1;
+  }
   return out;
 }
 
@@ -301,16 +359,27 @@ export function decide(select: WindowEval, fresh: WindowEval): { decision: Decis
   return { decision: 'adoptado', reason: `selección Δ ${f(select.delta)} [${f(select.ciLow)}; ${f(select.ciHigh)}], fresca Δ ${f(fresh.delta)}, nada significativamente peor` };
 }
 
-/** Elección entre vecinos: como mucho un «adoptado» por parámetro (el de Δ de selección más negativo). */
+/**
+ * Elección final de la ronda (enmienda 2, punto a): como mucho UN «adoptado» en toda la ronda, el de Δ de selección
+ * más negativo entre los que pasan la regla (empate: id del parámetro y valor, en orden). Los demás que pasaban quedan
+ * «rechazado» con el motivo. Modifica y devuelve `tested`.
+ */
 export function pickBest(tested: TestedChallenger[]): TestedChallenger[] {
-  const byParam = new Map<string, TestedChallenger[]>();
-  for (const t of tested) (byParam.get(t.paramId) ?? byParam.set(t.paramId, []).get(t.paramId)!).push(t);
-  for (const list of byParam.values()) {
-    const ok = list.filter((t) => t.decision === 'adoptado').sort((a, b) => a.select.delta - b.select.delta || a.to - b.to);
-    for (const t of ok.slice(1)) {
-      t.decision = 'rechazado';
-      t.reason = `también pasa la regla, pero el otro vecino (${ok[0].to}) mejora más en la selección (Δ ${ok[0].select.delta.toFixed(5)} frente a ${t.select.delta.toFixed(5)})`;
-    }
+  const ok = tested
+    .filter((t) => t.decision === 'adoptado')
+    .sort((a, b) => a.select.delta - b.select.delta || (a.paramId < b.paramId ? -1 : a.paramId > b.paramId ? 1 : 0) || a.to - b.to);
+  const best = ok[0];
+  const show = (t: TestedChallenger, v: number) => {
+    const p = PARAM_BY_ID.get(t.paramId);
+    return p ? showParam(p, v) : String(v);
+  };
+  for (const t of ok.slice(1)) {
+    t.decision = 'rechazado';
+    const vs = `Δ ${best.select.delta.toFixed(5)} frente a ${t.select.delta.toFixed(5)}`;
+    t.reason =
+      t.paramId === best.paramId
+        ? `también pasa la regla, pero el otro vecino (${show(best, best.to)}) mejora más en la selección (${vs})`
+        : `también pasa la regla, pero como mucho se adopta un cambio por ronda (enmienda 2) y ${best.paramId} ${show(best, best.from)} → ${show(best, best.to)} mejora más en la selección (${vs})`;
   }
   return tested;
 }
@@ -401,20 +470,25 @@ export function runRound(o: RoundOptions): { round: TuningRound; newOverrides: R
         from,
         to,
         target: targetText(p),
-        select: { delta: sel.delta, ciLow: sel.ciLow, ciHigh: sel.ciHigh, n: sel.n, ciHighAdj: sel.ciHighAdj, adjQ },
+        select: { delta: sel.delta, ciLow: sel.ciLow, ciHigh: sel.ciHigh, n: sel.n, ciHighAdj: sel.ciHighAdj, adjQ, ...(sel.adjOrder !== undefined ? { adjOrder: sel.adjOrder } : {}) },
         fresh: { delta: fr.delta, ciLow: fr.ciLow, ciHigh: fr.ciHigh, n: fr.n },
         worse: [...sel.worse, ...fr.worse],
         decision: d.decision,
         reason: d.reason,
       });
-      say(`  ${p.id} ${showParam(p, from)} → ${showParam(p, to)}: ${d.decision} · selección Δ ${sel.delta.toFixed(5)} [${sel.ciLow.toFixed(5)}; ${sel.ciHigh.toFixed(5)}] n ${sel.n} · fresca Δ ${fr.delta.toFixed(5)} n ${fr.n} (${run.seconds.toFixed(1)} s)${d.decision === 'rechazado' ? ` — ${d.reason}` : ''}`);
+      // antes de la elección final de la ronda (pickBest), «adoptado» solo significa que pasa la regla
+      say(`  ${p.id} ${showParam(p, from)} → ${showParam(p, to)}: ${d.decision === 'adoptado' ? 'pasa la regla' : d.decision} · selección Δ ${sel.delta.toFixed(5)} [${sel.ciLow.toFixed(5)}; ${sel.ciHigh.toFixed(5)}] n ${sel.n} · fresca Δ ${fr.delta.toFixed(5)} n ${fr.n} (${run.seconds.toFixed(1)} s)${d.decision === 'rechazado' ? ` — ${d.reason}` : ''}`);
     }
   }
+  // enmienda 2: como mucho una adopción por ronda
+  const passed = tested.filter((t) => t.decision === 'adoptado').length;
   pickBest(tested);
+  const winners = tested.filter((t) => t.decision === 'adoptado');
+  if (winners.length > 1) throw new Error(`regla: ${winners.length} adopciones en una ronda (como mucho 1)`);
+  if (passed > 1) say(`  ${passed} aspirantes pasan la regla; se adopta solo ${winners[0].paramId} → ${winners[0].to} (enmienda 2: un cambio por ronda)`);
   const newOverrides = { ...o.champion };
   const adopted: string[] = [];
-  for (const t of tested) {
-    if (t.decision !== 'adoptado') continue;
+  for (const t of winners) {
     newOverrides[t.paramId] = t.to;
     adopted.push(`${t.paramId}: ${t.from} → ${t.to}`);
   }
@@ -453,8 +527,26 @@ export function writeState(state: { params: ParamsFile; log: TuningRound[] }, di
   writeJsonAtomic(path.join(dir, TUNING_LOG_FILE_NAME), state.log);
 }
 
-/** Lee el estado completo. */
-export function readState(dir: string = LEARNING_DIR): { params: ParamsFile | null; overrides: Record<string, number>; warnings: string[]; log: TuningRound[] } {
+/**
+ * Lee el estado completo. `warnings`: avisos de params.json (los mismos que muestra el build, que sigue con los valores
+ * válidos). `problems`: por qué params.json o tuning-log.json NO son un estado fiel (ver readParamsFile y
+ * readTuningLogChecked); con alguno, scripts/autotune.ts sale con 1 sin ejecutar la ronda ni escribir nada.
+ */
+export function readState(dir: string = LEARNING_DIR): { params: ParamsFile | null; overrides: Record<string, number>; warnings: string[]; problems: string[]; log: TuningRound[] } {
   const r = readParamsFile(dir);
-  return { params: r.file, overrides: r.overrides, warnings: r.warnings, log: readTuningLog(dir) };
+  const l = readTuningLogChecked(dir);
+  const problems = [...r.problems, ...l.problems];
+  // writeState escribe siempre los dos archivos: un tuning-log.json con rondas sin params.json al lado no es un estado
+  // legítimo (restauración parcial, archivo borrado): seguir empezaría desde los valores del código y reescribiría
+  // params.json sin el campeón ni su historial.
+  const missing = missingParamsProblem(dir, l.log);
+  if (missing) problems.push(missing);
+  return { params: r.file, overrides: r.overrides, warnings: r.warnings, problems, log: l.log };
+}
+
+/** Problema si falta params.json pero tuning-log.json registra rondas (undefined si no). */
+export function missingParamsProblem(dir: string, log: readonly { tested?: readonly { decision?: unknown }[] }[]): string | undefined {
+  if (!log.length || fs.existsSync(path.join(dir, PARAMS_FILE_NAME))) return undefined;
+  const adopted = log.filter((round) => (round.tested ?? []).some((t) => t && t.decision === 'adoptado')).length;
+  return `${PARAMS_FILE_NAME} falta pero ${TUNING_LOG_FILE_NAME} registra ${log.length} ${log.length === 1 ? 'ronda' : 'rondas'} (${adopted} con cambios adoptados): estado incompleto, el campeón y su historial se han perdido`;
 }

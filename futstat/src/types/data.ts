@@ -1530,6 +1530,28 @@ export interface Combo6File {
 //    settled at 90' when the result arrives. A genuine prospective track record.
 //  - 'reconstruido': the walk-forward backtest of the current season (predictions recomputed with data prior to each
 //    match). Useful while the live ledger is young, but it is a reconstruction.
+// Both series are scored with the 90-minute result (extra time and penalties excluded).
+//
+// Every live record is exactly one of: settled, pending or voided ("anulada"). Voided = closed before kickoff because
+// the match stopped being scheduled (postponed, cancelled, started earlier than announced), rescheduled after the freeze
+// (the finished match kicked off more than 6 h away from the frozen kickoff) or still without a result 7 days after
+// kickoff. Voided records are excluded from every metric.
+
+/**
+ * Contract patterns shared by the producer (pipeline), the validator (scripts/validate-data.ts) and the app sanitizer.
+ * Runtime values: keep this module free of anything else that runs.
+ */
+/** model version "<code>+<params>" of a live record / byVersion row */
+export const LEARNING_VERSION_RE = /^[A-Za-z0-9._-]{1,40}\+[A-Za-z0-9._-]{1,40}$/;
+/**
+ * tunable parameter id. tuning.params is exactly the current registry; tuning.rounds[].tested[] and tuning.history[] may
+ * hold ids that have left the registry (published with label = id).
+ */
+export const LEARNING_PARAM_ID_RE = /^[a-z][A-Za-z0-9.]{0,47}$/;
+/** in-app route of learning.json links (one leading slash, lowercase segments: never protocol-relative or external) */
+export const LEARNING_ROUTE_RE = /^\/[a-z0-9-]+(\/[a-z0-9-]+)*$/;
+/** largest gap between builds that learning.json can publish (hours): gaps are measured within the last 7 days */
+export const LEARNING_MAX_GAP_HOURS = 168;
 
 /** Scores of a set of settled predictions (lower is better for rps/brier/logLoss). */
 export interface LearningScores {
@@ -1558,9 +1580,11 @@ export interface LearningScores {
 export interface LearningWeek extends LearningScores {
   /** ISO week, e.g. "2026-W49" (kickoff, UTC) */
   week: string;
-  /** Monday and Sunday of the week (YYYY-MM-DD) */
+  /** Monday and Sunday of the week (YYYY-MM-DD): always the full ISO week, also when it is still running */
   from: string;
   to: string;
+  /** the ISO week had not ended at generatedAt (only matches played until then): the UI labels it "en curso" */
+  partial?: true;
 }
 
 export interface LearningVersionRow extends LearningScores {
@@ -1602,10 +1626,16 @@ export interface LearningLive {
   label: string;
   /** first record ever (ISO) */
   since?: string;
-  /** records in the ledger (retention window), settled and still pending */
+  /** records in the ledger (retention window) = settled + pending + voided */
   records: number;
   settled: number;
+  /** waiting for their result: not closed and kickoff less than 7 days ago (or still to come) */
   pending: number;
+  /**
+   * voided ("anuladas"): postponed, cancelled or started earlier than announced before kickoff, rescheduled after the
+   * freeze, or without a result 7 days after kickoff. Excluded from every metric.
+   */
+  voided: number;
   /** most recent FIRST (max 26) */
   weeks: LearningWeek[];
   /** most recent FIRST (max 12) */
@@ -1644,6 +1674,7 @@ export interface LearningParam {
 }
 
 export interface LearningChallenger {
+  /** LEARNING_PARAM_ID_RE; may be an id that has left the registry (then label = id) */
   paramId: string;
   label: string;
   from: number;
@@ -1677,7 +1708,10 @@ export interface LearningTuning {
   params: LearningParam[];
   /** most recent FIRST (max 12) */
   rounds: LearningRound[];
-  /** adoptions since the beginning (params.json history), most recent FIRST (max 50) */
+  /**
+   * adoptions since the beginning (params.json history), most recent FIRST (max 50); paramId may have left the registry
+   * (then label = id)
+   */
   history: { at: string; paramId: string; label: string; from: number; to: number; roundId: string }[];
   /** ISO instant from which the next round is due (omitted before the first round: due on the next run) */
   nextDue?: string;
@@ -1694,15 +1728,15 @@ export interface LearningUpdates {
   dataUpdatedAt?: string;
   /** recent successful builds that wrote the ledger, most recent FIRST (max 48) */
   recentBuilds: string[];
-  /** median hours between consecutive builds in the last 7 days (omitted with < 2 builds) */
+  /** median hours between consecutive builds in the last 7 days (omitted with < 2 builds; ≤ LEARNING_MAX_GAP_HOURS) */
   medianGapHours?: number;
-  /** largest gap (hours) between consecutive builds in the last 7 days */
+  /** largest gap (hours) between consecutive builds in the last 7 days (≤ LEARNING_MAX_GAP_HOURS) */
   maxGapHours?: number;
 }
 
 export interface LearningLink {
   label: string;
-  /** app route, e.g. "/hoy" */
+  /** app route, e.g. "/hoy" (LEARNING_ROUTE_RE) */
   route: string;
   description: string;
 }
@@ -1725,6 +1759,10 @@ export interface HomeLearning {
   live7?: { n: number; accuracy: number; rps: number; marketN?: number; marketAccuracy?: number; modelAccuracyOnMarket?: number };
   /** settled records in the whole ledger */
   settled: number;
-  /** last tuning round */
+  /**
+   * last tuning round; `text` is its Spanish summary (the same wording as the page's round summary): "Adoptado: …", "k de
+   * n pruebas mejoraron su objetivo pero no superaron las demás comprobaciones; …", "Sin datos suficientes en …" or
+   * "n pruebas, ninguna mejora significativa; …"
+   */
   lastRound?: { id: string; at: string; adopted: number; tested: number; text: string };
 }

@@ -8,6 +8,11 @@ export interface LinePoint {
   /** número o fecha ISO */
   x: number | string;
   y: number;
+  /**
+   * punto poco fiable (muestra pequeña, periodo sin terminar): marcador hueco, fuera de la línea y sin contar para la
+   * escala Y automática (si se sale, se dibuja en el borde; el tooltip da su valor real)
+   */
+  faint?: boolean;
 }
 
 export interface LineSeries {
@@ -114,13 +119,18 @@ export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xF
       series.map((s, i) => ({
         ...s,
         color: s.color ?? SERIES_COLORS[i % SERIES_COLORS.length],
-        pts: s.points.map((p) => ({ x: toX(p.x), y: p.y })).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y)).sort((a, b) => a.x - b.x),
+        pts: s.points
+          .map((p) => ({ x: toX(p.x), y: p.y, faint: p.faint === true }))
+          .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+          .sort((a, b) => a.x - b.x),
       })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [series],
   );
   const xs = useMemo(() => [...new Set(prepared.flatMap((s) => s.pts.map((p) => p.x)))].sort((a, b) => a - b), [prepared]);
-  const allY = prepared.flatMap((s) => s.pts.map((p) => p.y)).concat((refLines ?? []).map((r) => r.y));
+  // la escala la fijan los puntos fiables (los huecos solo si no hay otros)
+  const solidY = prepared.flatMap((s) => s.pts.filter((p) => !p.faint).map((p) => p.y));
+  const allY = (solidY.length ? solidY : prepared.flatMap((s) => s.pts.map((p) => p.y))).concat((refLines ?? []).map((r) => r.y));
   if (!xs.length || !allY.length) return <div className={cx('text-[12px] text-ink-3', className)}>Sin datos suficientes</div>;
 
   let [ylo, yhi] = yDomain ?? [Math.min(...allY), Math.max(...allY)];
@@ -145,6 +155,8 @@ export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xF
   const xhi = xs[xs.length - 1];
   const sx = (x: number) => m.l + (xhi === xlo ? iw / 2 : ((x - xlo) / (xhi - xlo)) * iw);
   const sy = (y: number) => m.t + (1 - (y - ylo) / (yhi - ylo || 1)) * height;
+  /** y de un punto hueco, recortada al área del gráfico */
+  const syIn = (y: number) => Math.min(m.t + height, Math.max(m.t, sy(y)));
 
   // Marcas del eje X. Fechas: por TIEMPO (días/semanas/meses redondos), así la separación refleja el calendario.
   // Números: valores de los datos repartidos. En ambos casos se descartan las etiquetas que se solaparían.
@@ -254,15 +266,21 @@ export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xF
           ))}
           {prepared.map((s) => {
             if (!s.pts.length) return null;
-            const d = s.pts.map((p, i) => `${i ? 'L' : 'M'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join('');
-            const last = s.pts[s.pts.length - 1];
+            const solid = s.pts.filter((p) => !p.faint);
+            const d = solid.map((p, i) => `${i ? 'L' : 'M'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join('');
+            const last = solid[solid.length - 1];
             return (
               <g key={s.id}>
-                {area && prepared.length === 1 && (
-                  <path d={`${d}L${sx(last.x).toFixed(1)},${m.t + height}L${sx(s.pts[0].x).toFixed(1)},${m.t + height}Z`} fill={s.color} opacity={0.1} />
+                {area && prepared.length === 1 && last && (
+                  <path d={`${d}L${sx(last.x).toFixed(1)},${m.t + height}L${sx(solid[0].x).toFixed(1)},${m.t + height}Z`} fill={s.color} opacity={0.1} />
                 )}
-                <path d={d} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
-                <circle cx={sx(last.x)} cy={sy(last.y)} r={4} fill={s.color} stroke="rgb(var(--c-surface-1))" strokeWidth={2} />
+                {d && <path d={d} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />}
+                {last && <circle cx={sx(last.x)} cy={sy(last.y)} r={4} fill={s.color} stroke="rgb(var(--c-surface-1))" strokeWidth={2} />}
+                {s.pts
+                  .filter((p) => p.faint)
+                  .map((p) => (
+                    <circle key={p.x} cx={sx(p.x)} cy={syIn(p.y)} r={3.5} fill="rgb(var(--c-surface-1))" stroke={s.color} strokeWidth={1.5} strokeDasharray={sy(p.y) === syIn(p.y) ? undefined : '2 1.5'} />
+                  ))}
               </g>
             );
           })}
@@ -270,7 +288,17 @@ export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xF
             <g pointerEvents="none">
               <line x1={sx(hx)} x2={sx(hx)} y1={m.t} y2={m.t + height} stroke="rgb(var(--c-ink-3))" strokeWidth={1} />
               {readout.map(({ s, p }) =>
-                p ? <circle key={s.id} cx={sx(p.x)} cy={sy(p.y)} r={4.5} fill={s.color} stroke="rgb(var(--c-surface-1))" strokeWidth={2} /> : null,
+                p ? (
+                  <circle
+                    key={s.id}
+                    cx={sx(p.x)}
+                    cy={p.faint ? syIn(p.y) : sy(p.y)}
+                    r={4.5}
+                    fill={p.faint ? 'rgb(var(--c-surface-1))' : s.color}
+                    stroke={p.faint ? s.color : 'rgb(var(--c-surface-1))'}
+                    strokeWidth={2}
+                  />
+                ) : null,
               )}
             </g>
           )}

@@ -1,6 +1,6 @@
 # FutStat Lab
 
-[![Actualización diaria](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml/badge.svg)](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml)
+[![Actualización automática](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml/badge.svg)](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml)
 
 **Dashboard de analítica y predicción de fútbol que se actualiza solo, aproximadamente cada hora.**
 
@@ -45,9 +45,11 @@ FutStat Lab tiene dos piezas:
    como un dashboard deportivo: partidos populares, una sección por liga y por competición, análisis
    completo de cada partido, jugadores, apuestas de valor y la metodología con su backtest.
 
-Un workflow de GitHub Actions ejecuta el pipeline **aproximadamente cada hora** (GitHub puede saltarse ejecuciones
-programadas; ver [Actualización automática](#actualización-automática)), compila la web y la despliega en
-GitHub Pages. No hay servidor ni base de datos: todo es estático, rápido y gratuito de alojar.
+Un workflow de GitHub Actions ejecuta el pipeline **aproximadamente cada hora**, compila la web y la despliega en
+GitHub Pages; otro, el **latido**, marca ese ritmo lanzándolo cuando la web publicada tiene una hora, porque GitHub
+entrega muy pocas de las ejecuciones programadas de este repositorio (ver
+[Actualización automática](#actualización-automática)). No hay servidor ni base de datos: todo es estático, rápido y
+gratuito de alojar.
 
 Durante los partidos, la propia web consulta el marcador del día de ESPN cada 60 segundos para mostrar
 resultados en vivo sin esperar a la siguiente actualización.
@@ -83,7 +85,7 @@ Para generarlo en local: `npm run build:standalone` → `standalone/FutStat-Lab.
 | **Equipo** | `/t/<id>` | Elo e historial, estadísticas de temporada (local/visitante), forma, todos sus partidos, próximos rivales y plantilla con estado de forma. |
 | **Jugadores y estado de forma** | `/jugadores` | Ranking global por índice de forma (0–100) con goles, asistencias, tiros, tiros a puerta, tarjetas, faltas cometidas y recibidas, fueras de juego, paradas, métricas por 90 minutos y sus últimos 5 partidos. |
 | **Apuestas de valor** | `/valor` | Selecciones donde la probabilidad del modelo supera a la implícita en la cuota (EV positivo), con *edge*, cuota justa, confianza y stake sugerido por Kelly fraccional. |
-| **Aprendizaje** | `/aprendizaje` | Si el modelo está mejorando o no, con honestidad: registro **en vivo** de predicciones guardadas antes de cada partido y congeladas en el saque inicial (acierto, RPS, Brier y log-loss por semana y por versión del modelo, comparación con el mercado en los mismos partidos, calibración y tendencia de 28 días con IC), separado siempre de la serie **reconstruida** del backtest; parámetros ajustables con su valor vigente y su rejilla; cada ronda semanal campeón/aspirante con lo probado, el resultado y el motivo (también cuando no cambia nada), historial de cambios y próxima ronda; y la cadencia real de actualización (builds recientes y hueco mediano y máximo). |
+| **Aprendizaje** | `/aprendizaje` | Si el modelo está mejorando o no, con honestidad: registro **en vivo** de predicciones guardadas antes de cada partido y congeladas en el saque inicial (liquidadas, pendientes y anuladas; acierto, RPS y Brier del 1X2 por semana, con la semana en curso marcada «en curso»; Brier semanal de más/menos 2,5, ambos marcan, córners y tarjetas; acierto y RPS por versión del modelo; comparación con el mercado en los mismos partidos, calibración y tendencia de 28 días con IC), separado siempre de la serie **reconstruida** del backtest (últimas 26 semanas); parámetros ajustables con su valor vigente, su valor de fábrica y su turno (la rejilla de cada uno está en `/modelo`, apartado «Aprendizaje continuo»); las últimas 12 rondas semanales campeón/aspirante con lo probado, el resultado y el motivo (también cuando no cambia nada), historial de cambios, próxima ronda y la regla con sus enmiendas fechadas; y la cadencia real de actualización (builds recientes y hueco mediano y máximo). |
 | **Modelo / Backtest** | `/modelo` | Metodología explicada, parámetros, y resultados del backtest *walk-forward*: Brier, log-loss, RPS, acierto, calibración y comparación contra el mercado y contra una referencia ingenua. |
 
 ---
@@ -683,7 +685,8 @@ Código: [`pipeline/learning/`](pipeline/learning) (registro en vivo en `ledger.
 parámetros en `params.ts`, autoajuste en `autotune.ts`, publicación en `publish.ts`); página `/aprendizaje`
 (`public/data/learning.json`). No se puede prometer que el modelo «mejore siempre»: el fútbol tiene mucho azar y
 probar muchos cambios y quedarse con el que mejor sale produce mejoras de pura suerte. Lo que sí se garantiza es que
-**solo cambia algo cuando la evidencia dice que mejora** y que todo queda medido y publicado, también cuando no mejora.
+**solo cambia algo cuando la evidencia dice que mejora** y que todo queda medido y registrado, también cuando no mejora
+(la página publica las últimas 12 rondas y los últimos 50 cambios adoptados).
 
 **1. Qué se re-ajusta en cada actualización (sin intervención).** Con cada resultado nuevo se recalculan el Elo, los
 Dixon-Coles de cada liga, los parámetros de empate y el modelo Elo→goles, las proyecciones de córners, tarjetas, tiros
@@ -696,46 +699,85 @@ programado que empieza en los próximos 7 días, la predicción publicada en ese
 ambos marcan, totales de córners, tarjetas, faltas, tiros y tiros a puerta en las líneas del banco, cuotas 1X2 y de
 goles, y la versión del modelo (`<commit corto o "local">+<"base" o hash de las sobrescrituras>`).
 - **Congelación:** el registro se actualiza en cada build hasta el inicio y queda **congelado desde el saque inicial**
-  (la regla no depende de ningún estado guardado). Un partido que deja de estar programado antes de empezar se cierra
-  una vez y también se congela.
-- **Liquidación:** marcador a 90 minutos (sin estadísticas si hubo prórroga); nunca se sobrescribe, los builds
-  posteriores solo completan estadísticas que faltaban.
-- **Seguridad:** solo se escribe tras un build válido (después de sustituir `public/data/`), por mes de forma atómica;
-  un mes ilegible no se reescribe. Es de solo lectura con `--only`, `--fast`, `--variant`, `--no-ledger`, con un `--out`
-  distinto del normal sin `--ledger-dir` y con un `--now` anterior al último build registrado. Retención de 400 días
-  (≈ 0,86 KB por registro: unos 0,8 MB al mes y unos 10 MB en total). `data-store/ledger/builds.json` guarda los
-  instantes de los builds recientes (hasta 500, últimos 30 días).
+  (la regla no depende de ningún estado guardado).
+- **Liquidación:** marcador a 90 minutos (sin prórroga ni penaltis; sin estadísticas si hubo prórroga); nunca se
+  sobrescribe, los builds posteriores solo completan estadísticas que faltaban. Las dos series de la página (en vivo y
+  reconstruida) se puntúan igual, a 90 minutos.
+- **Liquidadas, pendientes y anuladas:** cada registro es exactamente una de las tres (en `learning.json`,
+  `live.records = settled + pending + voided`). Una predicción **anulada** no entra en ninguna métrica:
+  1. si el partido dejó de estar programado antes de empezar (aplazado, cancelado o empezado antes de hora): el
+     registro se cierra una sola vez (`closed`) y no se liquida nunca, aunque el partido se juegue después con el mismo id;
+  2. si, cuando llega el resultado, el partido empezó a más de 6 h del inicio congelado (reprogramado después de
+     congelarse): se guarda `closed = { at, reason: 'reprogramado' }` y no se liquida; y si empezó ANTES del inicio
+     congelado y la última actualización del registro es de después de su inicio real (un build lo vio «programado»
+     cuando ya se jugaba): `closed = { at, reason: 'registrado después del inicio real' }`, tampoco se liquida;
+  3. si 7 días después del inicio sigue sin resultado: se decide al publicar (no se guarda); si el resultado llega
+     después y no aplica el caso 2, se liquida con normalidad.
+- **Semana en curso:** la semana ISO que aún no ha terminado se publica con `partial: true` (solo partidos jugados
+  hasta esa actualización; `from`/`to` siguen siendo el lunes y el domingo) y la página la marca «en curso».
+- **Seguridad:** solo se escribe tras un build válido (después de sustituir `public/data/`), por mes de forma atómica.
+  Un mes ilegible no se reescribe, y las entradas mal formadas de un mes legible se ignoran con un aviso pero se
+  **conservan** tal cual al reescribirlo (el registro no se puede regenerar: nunca se borra historia). Es de solo
+  lectura con `--only`, `--fast`, `--variant`, `--no-ledger`, con un `--out` distinto del normal sin `--ledger-dir`,
+  con un `--now` anterior al último build registrado y con un `--now` a **más de 15 minutos del reloj del sistema**
+  (en el pasado o en el futuro), salvo que `--ledger-dir` apunte a un registro aparte, distinto de `data-store/ledger`;
+  las marcas de builds posteriores al reloj del sistema se ignoran. En CI, lo que anota un build solo se conserva si su
+  despliegue en Pages sale bien (job `promote`, ver [Actualización automática](#actualización-automática)). Retención
+  de 400 días (≈ 0,86 KB por registro: unos 0,8 MB al mes y unos 10 MB en total). `data-store/ledger/builds.json`
+  guarda los instantes de los builds recientes (hasta 500, últimos 30 días).
 - **Lo publicado:** la serie **en vivo** (lo único que demuestra rendimiento real) y la **reconstruida** (backtest
   walk-forward de 26 semanas) salen de las mismas funciones pero van en campos separados y nunca se mezclan. Tendencia:
   últimos 28 días frente a los 28 anteriores en RPS y en RPS del modelo menos RPS del mercado en los mismos partidos,
   con IC 95 % bootstrap por días; con menos de 100 partidos liquidados por ventana, «sin datos».
 
-**3. Autoajuste semanal campeón/aspirante** (`npm run learn:tune`; regla pre-registrada en la cabecera de
-[`pipeline/learning/autotune.ts`](pipeline/learning/autotune.ts) antes de ejecutar ninguna ronda):
+**3. Autoajuste semanal campeón/aspirante** (`npm run learn:tune`; regla pre-registrada el 3-dic-2026 en la cabecera de
+[`pipeline/learning/autotune.ts`](pipeline/learning/autotune.ts) antes de ejecutar ninguna ronda, con dos enmiendas
+fechadas debajo):
 1. **Cuándo:** hay ronda si la última tiene 7 días o más (o con `--force`); si no, no se toca nada.
 2. **Ventanas** (partidos terminados, resultado a 90', predicción walk-forward): selección = [ahora − 63 d, ahora − 7 d);
-   fresca = [máx(ahora − 7 d, ronda anterior), ahora). Las ventanas frescas nunca se solapan entre rondas ni con la
-   selección de su ronda.
-3. **Qué se prueba:** rotación fija de 4 turnos por semana ISO (semana k ⇒ turno k mod 4, 3 parámetros por ronda); de
-   cada parámetro, sus dos vecinos en la rejilla del valor campeón. Campeón = producción con las sobrescrituras
+   fresca = [máx(ahora − 7 d, ronda anterior), ahora), con «ahora» = el instante en que se ejecuta la ronda (dos
+   ejecuciones de la misma ronda a horas distintas ven partidos algo distintos). Las ventanas frescas nunca se solapan
+   entre rondas ni con la selección de su ronda.
+3. **Qué se prueba:** rotación fija de 4 turnos, 3 parámetros por ronda. **Turno = semanas completas desde el lunes
+   29-dic-2025 (00:00 UTC), módulo 4**, sin reiniciar con el año, así que cada parámetro se revisa exactamente una vez
+   cada 4 semanas (en 2026 equivale a la semana ISO − 1: la semana ISO 49, la del 3-dic-2026, es del turno 0). De cada
+   parámetro se prueban sus dos vecinos en la rejilla del valor campeón. Campeón = producción con las sobrescrituras
    vigentes; aspirante = el campeón con ese único valor cambiado, ejecutado con el **mismo código que el build**.
 4. **Medida:** Δ = pérdida del aspirante − pérdida del campeón (negativo = mejora), media de las métricas objetivo del
-   parámetro (en su segmento si lo tiene: los del árbitro solo con «árbitro conocido»), con IC 95 % bootstrap por días
-   (1.000 réplicas, semilla fija), en las dos ventanas.
+   parámetro, solo en su segmento si lo tiene (los del árbitro, «árbitro conocido»; `totals.s`, partidos sin línea de
+   goles de la casa y fuera de copas, que es donde actúa), con IC 95 % bootstrap por días (1.000 réplicas, semilla
+   fija), en las dos ventanas.
 5. **Decisión, en este orden:** «sin datos» si la selección tiene menos de 300 partidos con dato o la fresca menos de
-   60; «rechazado» si el IC alto de la selección es ≥ 0; «rechazado» (enmienda 1, 3-dic-2026: comparaciones
-   múltiples) si el cuantil 1 − 0,025/m del mismo bootstrap de la selección no es < 0, con m = aspirantes de la ronda
-   (Bonferroni; con 6, el 99,6 %); «rechazado» si la fresca empeora (Δ > 0); «rechazado» si
-   alguna métrica principal del banco es significativamente peor (IC bajo > 0) en cualquiera de las dos ventanas;
-   «adoptado» en otro caso. Como mucho una adopción por parámetro y ronda (el vecino de Δ de selección más negativo).
-6. **Registro:** cada ronda (también sin cambios o «sin datos») se añade a `data-store/learning/tuning-log.json` y se
-   publica; cada adopción entra en el historial de `data-store/learning/params.json` y rige desde el siguiente build.
+   60; «rechazado» si el IC alto de la selección es ≥ 0; «rechazado» (enmienda 1: comparaciones múltiples) si el límite
+   corregido no es < 0: el cuantil 1 − 0,025/m del mismo bootstrap de la selección, con m = aspirantes de la ronda
+   (Bonferroni), tomado con el estadístico de orden por arriba (con 1.000 réplicas y m = 6, la réplica 996.ª de las
+   ordenadas: el 99,6 %); «rechazado» si la fresca empeora (Δ > 0); «rechazado» si alguna métrica principal del banco
+   es significativamente peor (IC bajo > 0) en cualquiera de las dos ventanas; «adoptado» en otro caso. **Como mucho un
+   cambio por ronda** (enmienda 2; antes, uno por parámetro): entre todos los aspirantes que pasan todas las
+   comprobaciones se adopta el de Δ de selección más negativo (en empate, por id y valor) y los demás quedan «rechazado».
+6. **Registro:** cada ronda (también sin cambios o «sin datos») se añade a `data-store/learning/tuning-log.json`.
+   `learning.json` publica las **últimas 12** con cada aspirante y su motivo; el registro completo se guarda con los
+   datos del proyecto (caché de CI y copia de seguridad diaria), no se publica entero. Cada adopción entra en el
+   historial de `data-store/learning/params.json` (`learning.json` publica los últimos 50 cambios) y rige desde el
+   siguiente build.
 
-Contra el sobreajuste: rejillas cortas fijadas de antemano y un paso cada vez, un parámetro por aspirante, rotación
-(pocos parámetros por semana), IC entero por debajo de 0 corregido por el número de aspirantes, confirmación en una
-ventana fresca nunca vista y veto por cualquier métrica principal que empeore. Sin la corrección (regla original), una
-simulación placebo con datos reales (signo de los Δ de cada día invertido al azar ⇒ efecto real nulo) adoptaba algo
-por azar en ≈ 4–9 % de las rondas; con ella, ≈ 1–3 %.
+**Enmiendas** (la regla original no se borra; cada cambio se añade debajo, con fecha y motivo):
+- **Enmienda 1 (3-dic-2026).** Escrita después de ver una primera ejecución **local** de la ronda `r-2026-12-03`
+  (14:22 UTC), que no adoptó nada. Añade la corrección por comparaciones múltiples del punto 5: sin ella (regla
+  original), una simulación placebo con datos reales (signo de los Δ de cada día invertido al azar ⇒ efecto real nulo)
+  adoptaba algo por azar en ≈ 4–9 % de las rondas; con ella, ≈ 1–3 %. Solo hace la regla más estricta. La ronda
+  `r-2026-12-03` que registró CI (15:38 UTC, el mismo id) ya se ejecutó con ella.
+- **Enmienda 2 (3-dic-2026, tras la revisión del sistema desplegado; rige desde la ronda siguiente a `r-2026-12-03`,
+  que no cambia).** (a) Como mucho un cambio por ronda: los parámetros de un mismo turno mueven las mismas predicciones
+  (p. ej. `stats.priorN` y `referee.kCards`, las tarjetas) y su combinación nunca se evaluaba. (b) El límite corregido
+  se toma con el estadístico de orden por arriba, la réplica ⌈q·(R − 1)⌉ (con R = 1.000 y m = 6, la 996.ª: el «99,6 %»
+  publicado); antes se tomaba la 995.ª, algo más permisiva. (c) `totals.s` se mide solo en su segmento («sin línea de
+  goles», donde actúa). (d) Aclaración del punto 3: «semana k» son las semanas completas desde el lunes 29-dic-2025, no
+  el número de semana ISO (el código no cambia).
+
+Contra el sobreajuste: rejillas cortas fijadas de antemano y un paso cada vez, un parámetro por aspirante y un cambio
+por ronda, rotación (pocos parámetros por semana), IC entero por debajo de 0 corregido por el número de aspirantes,
+confirmación en una ventana fresca nunca vista y veto por cualquier métrica principal que empeore.
 
 | Turno | Parámetros (valor por defecto · rejilla) |
 |---|---|
@@ -745,29 +787,48 @@ por azar en ≈ 4–9 % de las rondas; con ella, ≈ 1–3 %.
 | 3 | `players.rateHalfLifeDays` (sin ponderar · 60–365 días o 0 = sin ponderar, 7) · `stats.leaguePriorN` (20 · 5–70, 7) · `props.oppAgN` (40 · 10–100, 8) |
 
 El núcleo lee estos valores con `modelParam(id, valorPorDefecto)`; `build.ts` y `eval-model.ts` cargan `params.json` al
-arrancar con validación estricta (un id desconocido o un valor fuera de la rejilla se ignora con un aviso
-`AVISO parámetros`). Sin `params.json`, la salida del build es idéntica byte a byte a la de antes del cambio.
-La metodología (`/modelo`) muestra los valores vigentes. Una ronda tarda 81–86 s en 4 CPU.
+arrancar con validación estricta (un valor fuera de la rejilla o un id que ya no está en el registro se ignoran con un
+aviso `AVISO parámetros`). `learn:tune` es más estricto: si `params.json` o `tuning-log.json` existen pero no se pueden
+leer o validar (JSON roto, otra versión, un valor fuera de la rejilla, entradas del historial o rondas mal formadas),
+sale con código 1 **sin escribir nada**, también con `--force` o `--dry-run`, hasta que alguien los revise; un id que
+ya no está en el registro solo da un aviso. Sin `params.json`, la salida del build es idéntica byte a byte a la de
+antes del cambio. La metodología (`/modelo`) muestra los valores vigentes, y en la tabla de parámetros un valor cambiado
+por el autoajuste aparece como texto («23 (por defecto 20, cambiado por el autoajuste)»). Una ronda tarda alrededor de
+minuto y medio en 4 CPU.
 
-**Primera ronda** (`r-2026-12-03`; selección 1-oct → 26-nov, 1.513 partidos; fresca 26-nov → 3-dic, 237): 6 aspirantes,
-ninguno adoptado.
+**Primera ronda** (`r-2026-12-03`, la que registró CI en el job `learn` el 3-dic-2026 a las 15:38 UTC; selección
+1-oct → 26-nov, 1.516 partidos; fresca 26-nov 15:38 → 3-dic 15:38 UTC, 234 partidos): 6 aspirantes, ninguno adoptado.
+Δ en unidades de la métrica objetivo (RPS del 1X2 en `elo.k`; media de los Brier de córners, tarjetas, faltas, tiros y
+tiros a puerta en `stats.priorN`); negativo = mejora.
 
 | Aspirante | Δ selección [IC 95 %] | Δ fresca | Decisión |
 |---|---|---|---|
-| `elo.k` 20 → 18 | +0,00005 [−0,00002; +0,00013] | +0,00006 | rechazado |
-| `elo.k` 20 → 23 | −0,00006 [−0,00018; +0,00003] | −0,00007 | rechazado (IC cruza 0) |
-| `stats.priorN` 40 → 32 | −0,00038 [−0,00052; −0,00026] | −0,00077 | rechazado: la prop «≥ 1 tiro a puerta» (Brier) empeora significativamente en las dos ventanas |
-| `stats.priorN` 40 → 50 | +0,00052 [+0,00039; +0,00065] | — | rechazado |
-| `referee.kCards` 30 → 23 / 40 | n = 2 | n = 0 | sin datos (ESPN no publica árbitros desde octubre) |
+| `elo.k` 20 → 18 | +0,00005 [−0,00002; +0,00013] (n 1.516) | +0,00006 (n 234) | rechazado (el IC cruza 0) |
+| `elo.k` 20 → 23 | −0,00006 [−0,00018; +0,00003] | −0,00008 | rechazado (el IC cruza 0) |
+| `stats.priorN` 40 → 32 | −0,00039 [−0,00053; −0,00026] (n 1.470) | −0,00072 (n 222) | rechazado: empeora significativamente el Brier de la prop «≥ 1 tiro a puerta» en las dos ventanas |
+| `stats.priorN` 40 → 50 | +0,00052 [+0,00040; +0,00066] | +0,00082 | rechazado (empeora) |
+| `referee.kCards` 30 → 23 y 30 → 40 | n = 2 | — | sin datos: solo 2 partidos con árbitro conocido (ESPN no publica árbitros desde octubre) |
 
-**4. Cadencia.** El objetivo es actualizar datos y predicciones aproximadamente cada hora. GitHub descarta muchas
-ejecuciones programadas (el 2-dic-2026 solo hubo 2, a las 03:39 y 15:05 UTC, con huecos de hasta 12 h); la antigüedad
-real del último build se toma del campo `generatedAt` de `data/meta.json` publicado, y la página Aprendizaje muestra
-los builds recientes con el hueco mediano y máximo. El workflow se dispara cada 10 minutos y solo compila si la
-publicación tiene 50 minutos o más (ver [Actualización automática](#actualización-automática)). `learn:tune` se
-ejecuta en CI después de publicar, en el job `learn`, y no hace nada si no toca ronda; lo que adopte se aplica en la
-siguiente publicación. CI conserva `data-store/ledger/` y `data-store/learning/` en la caché y en la copia de
-seguridad semanal.
+Las ventanas dependen del instante en que se ejecuta la ronda: la ejecución local de prueba de las 14:22 UTC (mismo id,
+antes de la enmienda 1) vio 1.513 y 237 partidos y cifras ligeramente distintas. La que cuenta y se publica es la de CI;
+el registro de referencia es la página `/aprendizaje`.
+
+**Relación con el holdout del banco de pruebas.** Las ventanas del autoajuste caen dentro del periodo del holdout de
+[`pipeline/experiments`](pipeline/experiments/README.md) (partidos desde el 16-sep-2026, sin fecha de fin): la
+selección de la primera ronda (1-oct → 26-nov) está entera dentro, y así será en cada ronda. Cada ronda ve cómo rinden
+sus aspirantes en esos partidos y, si adopta algo, el modelo queda ajustado en parte con ellos. Las miradas al holdout
+del 22 y el 26-nov-2026 siguen valiendo como resultados con fecha, pero desde el 3-dic-2026 ese holdout **ya no sirve
+como prueba intacta** para evaluaciones futuras.
+
+**4. Cadencia.** El objetivo es actualizar datos y predicciones aproximadamente cada hora. GitHub entrega muy pocas
+ejecuciones programadas de este repositorio (unas 2 al día, fuera cual fuera el cron: el 2-dic-2026, a las 03:39 y
+15:05 UTC; el 3-dic, con un cron cada 10 minutos desde las 15:33 UTC, ninguna en las 2,5 h siguientes), así que el ritmo
+lo marca el **latido** (`futstat-heartbeat.yml`), que lanza la actualización cuando la web publicada tiene 60 minutos;
+los cron quedan como respaldo cada 2 h (ver [Actualización automática](#actualización-automática)). La antigüedad real
+del último build se toma del campo `generatedAt` de `data/meta.json` publicado, y la página Aprendizaje muestra los
+builds recientes con el hueco mediano y máximo. `learn:tune` se ejecuta en CI después de publicar, en el job `learn`, y
+no hace nada si no toca ronda; lo que adopte se aplica en la siguiente publicación. CI conserva `data-store/ledger/` y
+`data-store/learning/` en la caché y en la copia de seguridad diaria.
 
 ### Parámetros principales
 
@@ -792,7 +853,8 @@ seguridad semanal.
 
 Todos están en `MODEL` dentro de [`pipeline/config.ts`](pipeline/config.ts). La contracción de córners, tarjetas, tiros y
 faltas (`PRIOR_N` = 40 partidos ficticios, vida media 150 días) está en
-[`pipeline/analytics/projections.ts`](pipeline/analytics/projections.ts).
+[`pipeline/analytics/projections.ts`](pipeline/analytics/projections.ts). Son los valores del código: si el autoajuste
+cambia alguno de los 12 parámetros ajustables (punto 17), el valor vigente se ve en `/modelo` y en `/aprendizaje`.
 
 ---
 
@@ -825,42 +887,93 @@ por árbitro no actúa.
 - La API de ESPN **no es oficial ni está documentada**: puede cambiar o fallar sin aviso. El pipeline
   tolera caídas parciales (una competición que falla no detiene las demás), descarta los registros que no
   entiende y reutiliza el almacén de la ejecución anterior (ver [Seguridad y robustez](#seguridad-y-robustez)).
-- Los datos se recalculan **aproximadamente cada hora** (GitHub puede saltarse ejecuciones programadas, así que a
-  veces el hueco es mayor); solo los marcadores en vivo se refrescan en tiempo real desde el navegador.
+- Los datos se recalculan **aproximadamente cada hora** (lo marca el latido; si una actualización falla o GitHub tarda
+  en dar un runner, a veces el hueco es mayor); solo los marcadores en vivo se refrescan en tiempo real desde el
+  navegador.
 
 ---
 
 ## Actualización automática
 
-El workflow [`.github/workflows/futstat-daily.yml`](../.github/workflows/futstat-daily.yml)
-("FutStat Lab — actualización automática (aprox. cada hora)") hace todo el trabajo:
+Dos workflows de GitHub Actions hacen todo el trabajo:
+
+- [`.github/workflows/futstat-daily.yml`](../.github/workflows/futstat-daily.yml) ("FutStat Lab — actualización
+  automática"): descarga, calcula, valida, compila y publica (y, una vez por semana, el autoajuste).
+- [`.github/workflows/futstat-heartbeat.yml`](../.github/workflows/futstat-heartbeat.yml) ("FutStat Lab — latido
+  horario"): marca el ritmo; lanza la actualización cuando la web publicada tiene una hora.
 
 ```
-cron cada 10 min ─▶ gate: ¿web (meta.json) ≥ 50 min o commit sin publicar? ── no ─▶ fin (segundos)
-                                     │ sí
-ejecución manual ───────────────┬────┘
-push a main (futstat/**) ───────┴─▶ npm ci ─▶ restaurar data-store (caché) ─▶ data:fetch (ESPN)
-                                       ─▶ comprobar (sin recortes) y guardar data-store ─▶ data:build (modelos + JSON + registro en vivo)
-                                       ─▶ data:validate ─▶ npm test ─▶ npm run build ─▶ npm audit
-                                       ─▶ guardar data-store con el registro en vivo ─▶ GitHub Pages
-                                       ─▶ learn (si toca ronda semanal): npm run learn:tune ─▶ guardar data-store/learning
-pull request a main ───────────────▶ ci.yml: npm ci ─▶ npm audit ─▶ typecheck ─▶ tests ─▶ build (datos de prueba)
+latido: web ≥ 60 min, nada en marcha y la última lanzada hace ≥ 30 min ──┐ (origen=latido)
+cron de respaldo cada 2 h (si GitHub lo entrega) ────────────────────────┤
+                                                                         ▼
+gate: ¿web (meta.json) ≥ 50 min o commit sin publicar? ¿pasó la espera tras fallos? ── no ─▶ fin (segundos)
+                                                                         │ sí
+ejecución manual ───────────────────────────────────────────────┬────────┘
+push a main (futstat/**) ───────────────────────────────────────┤
+                                                                ▼
+build:   npm ci ─▶ restaurar data-store (caché; si falta, la última copia de seguridad válida) ─▶ data:fetch (ESPN)
+         ─▶ comprobar (sin recortes) y guardar data-store ─▶ copia diaria (artefacto)
+         ─▶ data:build (modelos + JSON + registro en vivo) ─▶ data:validate ─▶ npm test ─▶ npm run build ─▶ npm audit
+         ─▶ guardar aparte el almacén tras el build (futstat-built-…)
+deploy:  GitHub Pages
+promote: solo si el despliegue salió bien, ese almacén pasa a ser la caché que restaura la siguiente ejecución (…-b)
+learn:   si toca ronda semanal: npm run learn:tune ─▶ guardar data-store/learning (…-t)
+
+pull request a main ─▶ ci.yml: npm ci ─▶ npm audit ─▶ typecheck ─▶ tests ─▶ build (datos de prueba)
 ```
 
-- **Horario:** aproximadamente **cada hora**. GitHub retrasa o descarta muchas ejecuciones programadas en horas de
-  carga (con los antiguos cron cada 3 h, el 2-dic-2026 solo hubo 2 ejecuciones, a las 03:39 y 15:05 UTC, con huecos
-  de hasta 12 h). Por eso el workflow se dispara cada 10 minutos (minutos 3, 13, 23, 33, 43 y 53, evitando el
-  minuto 0) y un primer job, `gate`, lee `data/meta.json` de la web publicada: solo compila si su `generatedAt` tiene
-  **50 minutos o más** (o si no se puede leer), o si el último despliegue de Pages es de un commit anterior al actual
-  de `main` (un push que llega mientras otra ejecución compila queda pendiente y el siguiente disparo programado lo
-  cancela: así se recupera en el siguiente disparo). Los disparos que sobran terminan en segundos sin tocar ESPN. Las
-  ejecuciones manuales y los push a `main` compilan siempre. GitHub puede seguir saltándose ejecuciones: el hueco
-  real entre builds (mediano y máximo) se publica en la página **Aprendizaje**. Si la publicación falla de forma
-  persistente (por ejemplo, ESPN caído más de 72 h), el workflow lo reintenta en cada disparo hasta que vuelve a
-  funcionar.
+- **Por qué un latido:** GitHub entrega muy pocas ejecuciones programadas de este repositorio, fuera cual fuera el
+  cron: unas 2 al día (el 2-dic-2026, a las 03:39 y 15:05 UTC, con huecos de hasta 12 h; el 3-dic, a las 03:11) y,
+  tras poner un cron cada 10 minutos a las 15:33 UTC del 3-dic, ninguna en las 2,5 h siguientes. Así que la cadencia
+  horaria ya no depende de los cron.
+- **Cómo funciona el latido:** cada latido es un único job que vigila durante unos 55 minutos. Cada pocos minutos lee
+  `generatedAt` de `data/meta.json` en la web publicada y la lista de ejecuciones de `futstat-daily.yml`, y lanza la
+  actualización (`workflow_dispatch` en `main` con `origen=latido`) cuando la web tiene **60 minutos o más**, no hay
+  ninguna ejecución en curso o en cola y la última se lanzó hace **30 minutos o más**. Si la API de GitHub no responde,
+  no lanza nada a ciegas: espera y lo vuelve a intentar. Si `meta.json` no se puede leer, cuenta los 60 minutos desde
+  la última ejecución lanzada (como mucho una por hora) y lo avisa. Si una ejecución lleva **más de 180 minutos** en
+  curso o en cola (atascada: una normal no pasa de unos 130), no lanza otra, avisa con un error y el latido termina en
+  rojo (GitHub manda un correo); hay que cancelarla a mano. Al terminar (salvo que lo hayan cancelado) **se lanza a sí
+  mismo** para el siguiente latido y **comprueba que aparece** en la lista de ejecuciones (un «aceptado» de la API no
+  garantiza que se cree); si no aparece o la API falla, lo reintenta con esperas crecientes durante unos 12 minutos y,
+  si no lo consigue, termina en rojo. Un latido dura al menos 10 minutos, así que un fallo inmediato no se convierte en
+  una ráfaga de ejecuciones. Solo hay una cadena viva: un latido nuevo cancela al que estaba esperando. Solo tiene
+  permiso para lanzar workflows y leer sus ejecuciones (`actions: write`), sin checkout ni secretos.
+- **Coste:** mantiene un runner ocupado casi todo el tiempo, casi siempre esperando. En un repositorio público los
+  minutos de los runners estándar de GitHub son gratuitos (en uno privado contarían contra la cuota de minutos de la
+  cuenta). Hace unas 15 llamadas por hora a la API de GitHub (el límite del token es de 1.000 por hora).
+- **Cómo pararlo:** desactiva el workflow «FutStat Lab — latido horario» en la pestaña **Actions** (menú «…» → *Disable
+  workflow*). El latido en curso puede seguir hasta su final (como mucho unos 75 minutos) y entonces no podrá lanzar el
+  siguiente; para cortarlo ya, cancélalo en Actions. Para reanudarlo, vuelve a activarlo y pulsa **Run workflow** (o
+  espera a la siguiente ejecución de la actualización, que lo relanza). Sin latido, la web se sigue actualizando con el
+  cron de respaldo (cuando GitHub lo entrega), los push y las ejecuciones manuales.
+- **Si la cadena se rompe:** cada ejecución de `futstat-daily.yml` en `main` (push, manual, programada o del propio
+  latido) tiene un job pequeño, `latido`, que mira si hay algún latido en cola o en curso y, si no hay ninguno y el
+  workflow del latido está activo, lanza uno. Así una cadena rota no depende de que GitHub entregue el cron de respaldo
+  del latido. Si el latido está desactivado a propósito, no hace nada.
+- **Puerta (`gate`) y respaldo:** los cron (`17 */2 * * *` en la actualización y `41 */2 * * *` en el latido) son solo
+  un respaldo: si GitHub entrega el de la actualización, pasa por la misma puerta, y el del latido reinicia la cadena
+  si se había roto. La puerta trata igual el cron y el latido: solo compila si `generatedAt` tiene **50 minutos o más**
+  (o si no se puede leer), o si el último despliegue de Pages es de un commit anterior al actual de `main` (recupera un
+  push que la concurrencia canceló mientras otra ejecución compilaba); los disparos que sobran terminan en segundos sin
+  tocar ESPN. Las ejecuciones manuales (`origen=manual`, el valor por defecto) y los push a `main` compilan siempre. El
+  hueco real entre builds (mediano y máximo) se publica en la página **Aprendizaje**.
+- **Espera tras fallos:** si las últimas compilaciones del mismo commit fallaron (k seguidas; solo cuentan las que
+  fallaron en el job de compilación o en el de despliegue), la puerta no vuelve a compilar hasta que pasan
+  30 min · 2^(k−1) desde el inicio del último fallo: 30 min, 1 h, 2 h, 4 h y como mucho 6 h. Un commit nuevo reinicia la
+  cuenta, y las ejecuciones manuales y los push compilan siempre. Mientras dura la espera, el latido sigue lanzando una
+  ejecución cada 30 minutos, que la puerta termina en segundos (en verde, sin correo); esas no cuentan ni ocupan sitio
+  en la cuenta de fallos (las terminadas con éxito en menos de 5 minutos ni se consultan). Si la API no responde, se
+  compila.
 - **Almacén incremental:** `data-store/` se conserva entre ejecuciones con la caché de GitHub Actions, así
-  que cada pasada solo descarga lo nuevo y mantiene el histórico de cuotas. La **primera ejecución** parte
-  de cero y tarda bastante más (descarga hasta 180 días de resúmenes).
+  que cada pasada solo descarga lo nuevo y mantiene el histórico de cuotas. Si la caché falta (GitHub la expulsa tras
+  7 días sin uso, alguien la borró o el servicio falló), se reintenta una vez tras 45 s. Si sigue sin devolver nada, se
+  consulta la lista de cachés: si todavía hay alguna `futstat-store-` (o no se puede consultar), es un fallo pasajero
+  del servicio y el job falla en rojo **sin guardar nada** (la próxima ejecución lo reintenta), en vez de volver a una
+  copia de hasta un día y perder lo registrado desde entonces. Solo si la caché de verdad no existe se **restaura
+  automáticamente la copia de seguridad más reciente** que pase `check-store` (se prueban hasta 3). Solo sin ninguna copia
+  (la primera ejecución) parte de cero, con un aviso, y tarda bastante más (descarga hasta 180 días de resúmenes). Si no
+  se puede leer la lista de copias o ninguna sirve, el job falla en rojo sin guardar nada.
 - **Seguridad de la publicación:** `data:build` genera los JSON en un directorio temporal y solo sustituye
   `public/data/` si pasan la validación (contrato + umbrales de cordura). Si fallan la validación de datos, los
   tests o la compilación, no se despliega nada y la web sigue mostrando la última versión buena. Si ESPN no
@@ -870,38 +983,54 @@ pull request a main ───────────────▶ ci.yml: npm
   la web conserva la última versión buena. Una vulnerabilidad alta o crítica en una dependencia de producción
   (`npm audit`, al final del job para no impedir la descarga de datos) también bloquea la publicación. Más detalles en
   [`.github/SECURITY.md`](../.github/SECURITY.md).
-- **Registro en vivo y autoajuste:** `data:build` actualiza `data-store/ledger/`; al final del job (si validación,
-  tests, compilación y auditoría han ido bien y `check-store` lo aprueba) se guarda otra copia del almacén en la
-  caché (clave `…-b`), de modo que el registro solo recoge builds que se publican. Después de desplegar, el job
-  `learn` (solo en `main`, y solo cuando la última ronda de `data-store/learning/tuning-log.json` tiene 7 días o
-  más, la misma regla que aplica el script) ejecuta `npm run learn:tune`; si el estado de
-  `data-store/learning/` cambia, lo comprueba y lo guarda en la caché (clave `…-t`), y **la siguiente publicación ya
-  usa los parámetros adoptados**. Ese job no bloquea nunca la publicación (`continue-on-error`). Una ejecución
-  manual con la casilla **force_tune** fuerza una ronda.
-- **Copia de seguridad del almacén:** los lunes (pasadas programadas entre 00:00 y 05:59 UTC, hasta unas seis)
-  y en cada ejecución manual se sube `data-store/` (los `*.json` de cada competición y las carpetas `ledger/` y
-  `learning/`) como artefacto `futstat-data-store-<id>` (90 días). Para usarlo: descárgalo desde la ejecución en la
-  pestaña Actions y copia su contenido, con las carpetas `ledger/` y `learning/`, en `futstat/data-store/` (en local). Si la caché de CI se perdiera, la siguiente
-  ejecución vuelve a descargar los últimos 180 días; el histórico de cuotas previas y los resúmenes más antiguos solo
-  se conservan en estas copias.
+- **Registro en vivo y autoajuste:** `data:build` actualiza `data-store/ledger/`. Al final del job de compilación (si
+  validación, tests, compilación y auditoría han ido bien y `check-store` lo aprueba) el almacén se guarda **aparte**,
+  con la clave `futstat-built-<ejecución>-<intento>`, que la restauración normal (`futstat-store-…`) nunca recoge. Solo
+  si el despliegue en Pages sale bien, el job `promote` lo vuelve a guardar como `futstat-store-…-b`: así el registro
+  en vivo y la lista de builds solo recogen builds que de verdad se han publicado. Después, el job `learn` (solo en
+  `main`, y solo cuando la última ronda de `data-store/learning/tuning-log.json` tiene 7 días o más, la misma regla
+  que aplica el script) restaura exactamente ese almacén, ejecuta `npm run learn:tune` y, si `data-store/learning/`
+  cambia, lo comprueba y lo guarda en la caché (`…-t`): **la siguiente publicación ya usa los parámetros adoptados**.
+  `promote` y `learn` no guardan nada si ya existe un almacén más nuevo de otra ejecución, creado después de que empezara
+  este build (no hacen retroceder la caché; si solo falta la caché del paso 9 de esta ejecución, sí guardan). `learn` va después de publicar, así que nunca retrasa ni bloquea la web; si falla, la ejecución queda en rojo
+  (GitHub avisa por correo) y no se vuelve a intentar hasta pasadas 24 h, salvo con **force_tune**. Tiene un máximo de
+  20 minutos para la ronda y 35 para todo el job, y «Re-run failed jobs» funciona con él. Una ejecución manual con la
+  casilla **force_tune** fuerza una ronda.
+- **Copia de seguridad del almacén:** **diaria**. La primera compilación de cada día (UTC) y cada ejecución manual
+  suben `data-store/` (los `*.json` de cada competición y las carpetas `ledger/` y `learning/`) como artefacto
+  `futstat-data-store-<ejecución>-<intento>` (35 días). CI la restaura sola si falta la caché (ver «Almacén
+  incremental»). En local: descárgala desde la ejecución en la pestaña Actions y copia su contenido, con las carpetas
+  `ledger/` y `learning/`, en `futstat/data-store/`. El histórico de cuotas previas, los resúmenes más antiguos, el
+  registro en vivo y el estado del autoajuste solo se conservan en la caché y en estas copias. Para volver a un almacén
+  anterior en CI, borra las cachés `futstat-store-*` más recientes (Actions → Caches, o `gh cache delete`).
 
 ### Cómo activarlo (una sola vez)
 
 1. En GitHub: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
-2. Asegúrate de que el workflow está en la rama por defecto (`main`): **los cron solo se ejecutan en la
-   rama por defecto**.
-3. Lanza la primera ejecución a mano: **Actions → "FutStat Lab — actualización automática" → Run workflow**
+2. Asegúrate de que los dos workflows están en la rama por defecto (`main`): **los cron y el latido solo funcionan en
+   `main`**.
+3. Lanza la primera actualización a mano: **Actions → "FutStat Lab — actualización automática" → Run workflow**
    (o `gh workflow run futstat-daily.yml`).
-4. Al terminar, la web queda en **https://denisjara.github.io/denisjara/**.
+4. El latido arranca solo cuando `futstat-heartbeat.yml` llega a `main` (un push de ese archivo); si no, o si la cadena
+   se ha parado, lánzalo a mano: **Actions → "FutStat Lab — latido horario" → Run workflow** (o
+   `gh workflow run futstat-heartbeat.yml`).
+5. Al terminar, la web queda en **https://denisjara.github.io/denisjara/**.
 
 **Notas:**
 
-- GitHub puede retrasar o descartar ejecuciones programadas en horas de mucha carga: por eso hay un disparo cada
-  10 minutos y el job `gate` deja pasar solo los necesarios (aprox. uno por hora).
-- En repositorios públicos, GitHub **desactiva los workflows programados tras 60 días sin actividad** en
-  el repositorio. Si ocurre, vuelve a activarlo desde la pestaña Actions.
+- GitHub descarta casi todas las ejecuciones programadas de este repositorio: por eso el ritmo lo marca el latido y
+  los cron solo son respaldo. Si la cadena del latido se rompe (por ejemplo, porque no se pudo lanzar o confirmar el
+  siguiente), el job termina en rojo; la reinicia la siguiente ejecución de la actualización (push, manual o
+  programada: su job `latido`), el cron de respaldo cuando GitHub lo entrega, o un lanzamiento a mano.
+- **60 días sin actividad:** en repositorios públicos, GitHub **desactiva los workflows programados tras 60 días sin
+  actividad** en el repositorio. Afecta a los dos workflows, porque los dos tienen un cron de respaldo, y un workflow
+  desactivado tampoco acepta lanzamientos manuales ni los del latido, así que la cadena se pararía. **No sabemos con
+  certeza** si las ejecuciones que el latido encadena con `workflow_dispatch` cuentan como actividad para esa regla (no
+  lo hemos comprobado y la documentación de GitHub no lo aclara); un commit sí cuenta. Si ocurre, vuelve a activar los
+  dos desde la pestaña Actions y lanza el latido a mano. Quitar los cron de respaldo evitaría la regla, pero entonces
+  nada reiniciaría la cadena si se rompe.
 - El workflow solo despliega desde `main`; una ejecución manual en otra rama compila y valida, pero no
-  publica.
+  publica. El latido solo actúa en `main`.
 
 ---
 
@@ -930,7 +1059,7 @@ npm run dev
 | `npm run data:update` | `data:fetch` + `data:build`. |
 | `npm run data:validate` | Comprueba que los JSON publicados cumplen el contrato y los umbrales de cordura. |
 | `npm run data:mock` | Genera datos de ejemplo realistas en `public/mock-data/` (sin red). |
-| `npm run learn:tune` | Autoajuste semanal campeón/aspirante: si toca ronda, prueba los parámetros del turno y escribe `data-store/learning/` (`--dry-run` no escribe, `--force` ignora el calendario, `--now=ISO`). Sale con 0 también si no adopta nada. |
+| `npm run learn:tune -- [opciones]` | Autoajuste semanal campeón/aspirante: si toca ronda, prueba los parámetros del turno y escribe `data-store/learning/`. Las opciones van **siempre después de `--`** (sin él, npm se las queda y el script se niega a hacer nada): `--dry-run` (calcula y muestra sin escribir), `--force` (ignora el calendario), `--state-dir=<dir>` (otro directorio de estado); solo con `--dry-run`, `--now=<ISO>` y `--params=a,b` (diagnóstico). Ejemplo: `npm run learn:tune -- --dry-run`. Código de salida: 0 si no toca ronda o si la ronda termina (adopte algo o no); 1 si hay un error o el estado no se puede leer o validar, o si la última ronda tiene fecha futura (sin `--dry-run`), y entonces no escribe nada; 2 si la llamada es incorrecta (sin `--`, opción desconocida o suelta, `--now` o `--params` sin `--dry-run`, `--now` inválido, parámetro desconocido). |
 | `npx tsx scripts/eval-daily.ts` | Informe de los pronósticos del día con el `data-store` real (familias publicadas y descartadas, récord por categoría y combinadas), sin escribir en `public/`. |
 | `npx tsx scripts/eval-longshots.ts` | Informe de «Cuota alta 6+» con el `data-store` real: historial fuera de muestra por tipo, sin y con recalibración, calibración y apuestas de hoy, sin escribir en `public/`. |
 | `npx tsx scripts/eval-confidence.ts` | Informe de los pronósticos de alta confianza (holdout, walk-forward, reglas). |
@@ -960,6 +1089,11 @@ npm run data:build -- --only=laliga,premier   # publicar solo algunas competicio
 npm run data:build -- --no-sanity             # solo el contrato, sin umbrales de cordura (datos parciales)
 npm run data:build -- --allow-stale           # publicar aunque la última descarga correcta tenga más de 72 h
 npm run data:build -- --out=/tmp/futstat-out  # otra salida: debe no existir, estar vacía o ser una salida de FutStat
+npm run data:build -- --no-ledger             # no escribe el registro en vivo (lo lee igualmente para learning.json)
+npm run data:build -- --now=2026-12-01T12:00:00Z --out=/tmp/futstat-prueba --ledger-dir=/tmp/registro-prueba
+                                              # otra fecha de referencia (pruebas): con un --now a más de 15 min del
+                                              # reloj, data-store/ledger solo se lee; el registro se escribe solo en un
+                                              # --ledger-dir aparte como este
 npm run data:validate -- --no-sanity          # ídem para la validación suelta (también admite --allow-stale)
 ```
 
@@ -1033,9 +1167,13 @@ publique datos rotos ni dañe los datos guardados**, y que usar o desarrollar el
   un aviso en lugar de tumbar o bloquear el build. Cuotas con un margen imposible (fuera de −2 %…30 %) se descartan
   sin rechazar toda la publicación; partidos "en juego" de hace horas o "terminados" en el futuro se publican como
   pendientes; un partido terminado no pierde su marcador ni su resumen por un fallo puntual del scoreboard.
-- En CI, además, el almacén se compara con el restaurado de la caché: si una competición desaparece o pierde más del
-  25 % de sus datos, no se guarda en caché ni se publica. Se ejecutan los tests y se compila la web: cualquier fallo
-  impide el despliegue.
+- En CI, además, el almacén se compara con el restaurado de la caché (`scripts/check-store.ts`): si una competición
+  desaparece o pierde más del 25 % de sus datos, o aparecen archivos extraños, no se guarda en caché ni se publica. Un
+  daño en el contenido del registro en vivo o del estado del autoajuste (un mes ilegible, entradas mal formadas) es un
+  aviso (`::warning`), no un error, y lo dañado se conserva para revisarlo; solo bloquea si el registro pierde más del
+  25 % de sus predicciones, como cualquier otro recorte. Si la caché
+  falta, se restaura la última copia de seguridad diaria que pase esa comprobación. Se ejecutan los tests y se compila
+  la web: cualquier fallo impide el despliegue.
 
 ### Cadena de suministro y CI
 
@@ -1046,8 +1184,10 @@ publique datos rotos ni dañe los datos guardados**, y que usar o desarrollar el
   compilación antes de fusionar (márcalo como check obligatorio en la protección de `main`).
 - **Dependabot** propone las subidas cada semana (esperando 7 días desde cada versión nueva) y **CodeQL** analiza el
   código y los workflows en cada cambio y cada semana.
-- Workflows con **mínimos privilegios**: sin permisos por defecto, actions fijadas por SHA y credenciales que no se
-  guardan en el checkout. Política de avisos de seguridad en [`.github/SECURITY.md`](../.github/SECURITY.md).
+- Workflows con **mínimos privilegios**: sin permisos por defecto, actions fijadas por SHA, credenciales que no se
+  guardan en el checkout y ningún contexto `${{ }}` dentro de los scripts (todo pasa por `env:`). El latido
+  (`futstat-heartbeat.yml`) solo puede lanzar workflows y leer sus ejecuciones (`actions: write`), sin checkout, sin
+  actions de terceros y sin secretos. Política de avisos de seguridad en [`.github/SECURITY.md`](../.github/SECURITY.md).
 
 ### Tu Mac
 
@@ -1067,7 +1207,8 @@ publique datos rotos ni dañe los datos guardados**, y que usar o desarrollar el
 ## Estructura del proyecto
 
 ```
-.github/workflows/futstat-daily.yml   Actualización aprox. cada hora, despliegue en GitHub Pages y autoajuste semanal
+.github/workflows/futstat-daily.yml   Actualización (aprox. cada hora), despliegue en GitHub Pages y autoajuste semanal
+.github/workflows/futstat-heartbeat.yml  Latido: lanza la actualización cuando la web tiene 60 min (no depende de los cron)
 .github/workflows/ci.yml              Comprobaciones de cada pull request (auditoría, typecheck, tests, build)
 futstat/
 ├── ARCHITECTURE.md        Contrato entre módulos, fuente de datos y reglas de desarrollo
@@ -1110,7 +1251,7 @@ La app solo lee estos ficheros, todos tipados en [`src/types/data.ts`](src/types
 | `daily.json` | Pronósticos del día: hoy y los 3 días siguientes con partidos; por partido, pronósticos validados (máx. 2 por categoría y 8 por partido) con frase explicativa, números esperados y lectura; top del día, combinadas y récord fuera de muestra (global, por categoría y por combinada) |
 | `longshots.json` | Cuota alta 6+: apuestas de cuota ≥ 6 de hoy y los 3 días siguientes con partidos (patas, probabilidad, cuota justa y de la casa, valor esperado, frase con cifras, resultado de las ya jugadas), historial fuera de muestra por tipo, calibración en la banda baja y aviso +18 |
 | `combo6.json` | Combinada cuota 6 de mercados mezclados: regla (`rule`: cuota objetivo, banda de probabilidad por pata, patas, categorías, márgenes estimados), por día (hoy y siguientes) la combinada general (`main`, o `reason` si no hay) y las de cada competición continental (`byCompetition`), con cada pata (partido, categoría, mercado, selección, probabilidad, cuota justa y de la casa, origen `casa`/`derivada`/`estimada`, resultado), historial fuera de muestra (`history`: aciertos con Wilson, previsto, por categoría, racha, últimas 14) y nota |
-| `learning.json` | Aprendizaje: serie en vivo (`live`: registros, liquidados, semanas, por versión del modelo, totales, últimos 7 días, calibración, tendencias con IC y veredicto), serie reconstruida (`backtest`, nunca mezclada con la anterior), autoajuste (`tuning`: parámetros con valor y rejilla, últimas 12 rondas con cada aspirante, historial, próxima ronda y regla), cadencia (`updates`: builds recientes, hueco mediano y máximo), enlaces y notas; `home.json` → `learning` lleva un resumen |
+| `learning.json` | Aprendizaje: serie en vivo (`live`: registros = liquidados + pendientes + anulados (`voided`), semanas con acierto, RPS, Brier y log-loss —la semana sin terminar lleva `partial: true`—, por versión del modelo, totales, últimos 7 días, calibración, tendencias con IC y veredicto), serie reconstruida (`backtest`, nunca mezclada con la anterior), autoajuste (`tuning`: los 12 parámetros del registro con su valor vigente, el de fábrica y su turno —la rejilla no se publica aquí: está en `model.json`—, últimas 12 rondas con cada aspirante, historial de cambios, próxima ronda y regla; en rondas e historial puede aparecer el id de un parámetro que ya no está en el registro, con su id como etiqueta), cadencia (`updates`: builds recientes, hueco mediano y máximo), enlaces internos y notas; `home.json` → `learning` lleva un resumen con la frase de la última ronda (`lastRound.text`) |
 | `confidence.json` | Pronósticos de alta confianza de los próximos 14 días, resueltos recientes, acierto fuera de muestra (holdout) por nivel, fuente y familia, cobertura, cuota justa media, ROI con cuotas de cierre y reglas de producción |
 
 Convenciones: probabilidades en [0, 1], cuotas decimales, fechas ISO-8601 en UTC y textos en español.
@@ -1120,10 +1261,10 @@ seguridad):
 
 | Ruta | Contenido |
 |---|---|
-| `data-store/ledger/<AAAA-MM>.json` | `{ version: 1, records: Record<matchId, LedgerRecord> }` por mes del inicio: predicción registrada antes del partido (congelada en el saque inicial), cuotas, versión del modelo, cierre y liquidación. 400 días de retención |
+| `data-store/ledger/<AAAA-MM>.json` | `{ version: 1, records: Record<matchId, LedgerRecord> }` por mes del inicio: predicción registrada antes del partido (congelada en el saque inicial), cuotas, versión del modelo, cierre (`closed: { at, reason }`, también `reason: 'reprogramado'`) y liquidación. 400 días de retención |
 | `data-store/ledger/builds.json` | `{ version: 1, builds: string[] }`: instantes de los builds recientes (cadencia) |
 | `data-store/learning/params.json` | `{ version: 1, updatedAt, overrides: Record<paramId, number>, history: [{ at, paramId, from, to, roundId }] }`: sobrescrituras del campeón frente a los valores del código |
-| `data-store/learning/tuning-log.json` | Rondas del autoajuste: `{ id, at, slot, params, champion, windows: { select, fresh }, tested: [{ paramId, from, to, target, select: { n, delta, ciLow, ciHigh }, fresh: { n, delta, ciLow, ciHigh }, worse, decision, reason }], adopted, seconds }` (los NaN se guardan como `null`) |
+| `data-store/learning/tuning-log.json` | Rondas del autoajuste: `{ id, at, slot, params, champion, windows: { select, fresh }, tested: [{ paramId, from, to, target, select: { n, delta, ciLow, ciHigh, ciHighAdj, adjQ, adjOrder }, fresh: { n, delta, ciLow, ciHigh }, worse, decision, reason }], adopted, seconds }` (los NaN se guardan como `null`; `ciHighAdj`/`adjQ` desde la enmienda 1 y `adjOrder`, el estadístico de orden usado, desde la enmienda 2) |
 
 ---
 

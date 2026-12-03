@@ -69,7 +69,19 @@ soporte.
   al cargarlo (registros anómalos descartados, no propagados) y, antes de guardarlo en la caché
   de Actions, se compara con el almacén restaurado: si está dañado o una competición desaparece o
   pierde más del 25 % de sus datos, no se guarda (la siguiente ejecución parte del último almacén
-  bueno) y no se publica nada. Además se sube una copia semanal como artefacto (90 días).
+  bueno) y no se publica nada. Además se sube una copia de seguridad diaria como artefacto
+  (`futstat-data-store-*`, la primera compilación de cada día UTC y cada ejecución manual; se
+  conserva 35 días). Si la caché desaparece, el workflow restaura solo la copia más reciente que
+  pase la misma validación (prueba hasta 3) en lugar de empezar con un almacén vacío; si no puede
+  consultar la lista de copias, falla sin guardar nada.
+- El registro en vivo de predicciones y el estado del autoajuste viven en ese almacén. Un daño en
+  su contenido se avisa (`::warning`) y se descartan solo las entradas inválidas; sigue bloqueando
+  que el registro pierda más del 25 % de sus predicciones. El almacén tras la compilación solo
+  pasa a ser la caché «buena» después de un despliegue correcto (job `promote`), y ni `promote` ni
+  `learn` guardan si ya existe un almacén más reciente de otra ejecución.
+- La compilación solo escribe en el registro con el reloj real: una fecha simulada (`--now`) a más
+  de 15 minutos de la hora actual, o anterior a la última compilación registrada, deja el registro
+  en solo lectura (salvo que se use un directorio de registro aparte con `--ledger-dir`).
 - Si ESPN no responde, se compila con el almacén de la ejecución anterior: la web muestra la fecha
   real de la última descarga correcta y la validación rechaza publicar si tiene más de 72 h.
 
@@ -92,11 +104,25 @@ soporte.
 **GitHub Actions**
 
 - Cada action está fijada a un SHA de commit completo (con la versión en un comentario).
-- Permisos mínimos: ninguno por defecto; la puerta de frescura (`gate`) solo puede leer la lista de
-  despliegues (`deployments: read`, para recompilar si lo publicado es de un commit anterior) y lee
-  `data/meta.json` de la web pública, los jobs de compilación y de autoajuste (`learn`) solo pueden
-  leer el repositorio y el de despliegue solo puede publicar en Pages (`pages: write` + `id-token: write`).
-  La entrada manual `force_tune` llega a los scripts por `env:` y se compara literalmente con `true`.
+- Permisos mínimos: ninguno por defecto en ningún workflow. En la actualización
+  (`futstat-daily.yml`):
+  - la puerta de frescura (`gate`) solo puede leer la lista de despliegues (`deployments: read`,
+    para recompilar si lo publicado es de un commit anterior) y el historial de ejecuciones
+    (`actions: read`, para la espera tras fallos), y lee `data/meta.json` de la web pública;
+  - la compilación (`build`) solo puede leer el repositorio y la lista de artefactos y cachés
+    (`contents: read` + `actions: read`, para encontrar y restaurar la copia de seguridad);
+  - el despliegue solo puede publicar en Pages (`pages: write` + `id-token: write`);
+  - `promote` solo lee la lista de cachés (`actions: read`) y el autoajuste (`learn`) el
+    repositorio y la lista de cachés (`contents: read` + `actions: read`);
+  - `latido` solo puede lanzar el workflow del latido y leer sus ejecuciones (`actions: write`,
+    sin checkout): relanza la cadena si no hay ningún latido vivo.
+- El latido (`futstat-heartbeat.yml`) solo tiene `actions: write` (lanzar la actualización y el
+  siguiente latido con el `GITHUB_TOKEN`, y leer las ejecuciones): no hace checkout, no usa
+  actions de terceros ni secretos, solo actúa en `main` y una única cadena está viva a la vez
+  (concurrencia con `cancel-in-progress`). Para pararlo basta con desactivar el workflow en la
+  pestaña Actions.
+- Las entradas manuales llegan a los scripts por `env:` y se comparan literalmente: `force_tune`
+  con `true` y `origen` con `latido` (cualquier otro valor se trata como ejecución manual).
 - El token no se guarda en el checkout (`persist-credentials: false`), el proyecto no usa
   secretos propios y los workflows no interpolan datos no confiables dentro de los scripts.
 - Cada paso pesado tiene un tiempo máximo (`timeout-minutes`).

@@ -10,53 +10,67 @@
 # campeón/aspirante (npm run learn:tune); los parámetros que adopte se aplican
 # en la siguiente publicación.
 #
-# Jobs: gate (¿hace falta publicar?) → build → deploy → learn (solo si toca ronda).
+# Jobs: gate (¿hace falta publicar?) → build → deploy → promote (guarda el
+# registro en vivo solo si se ha publicado) → learn (solo si toca ronda); y, en
+# paralelo, latido (relanza la cadena del latido si no hay ninguno vivo).
+#
+# Quién lo lanza: el LATIDO (.github/workflows/futstat-heartbeat.yml), que vigila
+# la web y lanza esta actualización con origen=latido cuando la publicación tiene
+# 60 minutos; un cron de respaldo cada 2 horas; los push a main y las ejecuciones
+# manuales. GitHub entrega muy pocas ejecuciones programadas de este repositorio
+# (unas 2 al día, fuera cual fuera el cron), así que la cadencia horaria no depende
+# de los cron.
 #
 # Requisito único: Settings → Pages → Build and deployment → Source: "GitHub Actions".
-# Nota: los cron de GitHub solo se ejecutan en la rama por defecto (main) y
-# pueden retrasarse o descartarse en horas de mucha carga (ver "on:").
 #
 # Reglas de seguridad de este workflow (mantenerlas al editarlo):
 #   - Cada action está fijada a un SHA de commit completo (el comentario indica
 #     la versión). Dependabot (.github/dependabot.yml) propone las subidas.
 #   - Permisos mínimos por job: nada por defecto; "gate" solo lee la lista de
-#     despliegues (y la web pública), "build" y "learn" solo leen el repo y
-#     "deploy" solo puede publicar en Pages.
+#     despliegues y el historial de ejecuciones (y la web pública); "build" lee el
+#     repo y las ejecuciones/artefactos (copias de seguridad del almacén);
+#     "promote" y "learn" solo leen la lista de cachés (y "learn" el repo);
+#     "deploy" solo puede publicar en Pages; "latido" solo lanza el workflow del
+#     latido y lee sus ejecuciones (actions: write).
 #   - Nunca interpolar contextos ${{ ... }} no confiables (títulos, ramas,
 #     mensajes de commit, entradas de usuario...) dentro de `run:`. Si hace falta
-#     un valor, pasarlo por `env:` y leerlo como variable de shell entre comillas.
+#     un valor, pasarlo por `env:` y leerlo como variable de shell entre comillas
+#     (las entradas se comparan literalmente: "latido", "true").
 #   - Si ESPN cae, se compila con el almacén de la ejecución anterior. La web
 #     muestra la antigüedad REAL de los datos (meta.dataUpdatedAt, la última
 #     descarga correcta) y la validación rechaza publicar si esa descarga tiene
 #     más de 72 h: entonces el job falla en rojo y la web conserva la última
 #     versión buena (con su indicador de frescura en ámbar).
 #   - Si algo falla, no se despliega nada y la web sigue mostrando la última
-#     versión buena.
+#     versión buena. Tras fallos seguidos, la puerta espera cada vez más antes de
+#     volver a compilar (30 min, 1 h, 2 h, 4 h y como mucho 6 h).
 # ---------------------------------------------------------------------------
 name: "FutStat Lab — actualización automática"
 
 on:
-  # Objetivo: publicar aproximadamente CADA HORA (resultados nuevos, cuotas que se
-  # mueven, partidos del día y el registro en vivo de predicciones antes de cada saque).
-  # GitHub descarta buena parte de las ejecuciones programadas cuando hay carga: con
-  # los antiguos cron cada 3 h (:17 y :47) el 2-dic-2026 solo hubo 2 ejecuciones
-  # (03:39 y 15:05 UTC), con huecos de hasta 12 h. Por eso se programa un disparo
-  # cada 10 minutos (minutos 3, 13, 23… para evitar el minuto 0, el más congestionado)
-  # y el job "gate" decide si de verdad hace falta: solo compila si la última
-  # publicación (generatedAt de data/meta.json) tiene 50 minutos o más. Así, aunque
-  # GitHub se salte muchos disparos, alguno llega cada hora, y los que sobran terminan
-  # en segundos sin descargar nada de ESPN.
-  # La concurrencia del workflow (abajo) impide que dos ejecuciones se solapen; GitHub
-  # deja como mucho una pendiente y cancela las demás (aparecen como "cancelled").
+  # Cron de RESPALDO cada 2 horas (minuto 17, lejos del minuto 0, el más congestionado).
+  # La cadencia horaria la marca el latido (futstat-heartbeat.yml): GitHub descarta casi
+  # todas las ejecuciones programadas de este repositorio (2-dic-2026: 2 ejecuciones en
+  # todo el día; 3-dic: con un cron cada 10 minutos, ninguna en 2,5 h). Si este cron llega,
+  # la puerta (job gate) solo compila cuando de verdad hace falta.
   schedule:
-    - cron: '3,13,23,33,43,53 * * * *'
-  # Ejecución manual desde la pestaña Actions ("Run workflow"). Siempre compila.
+    - cron: '17 */2 * * *'
+  # Ejecución manual desde la pestaña Actions ("Run workflow"): siempre compila.
+  # El latido también la usa, con origen=latido: entonces la puerta decide igual que en
+  # una ejecución programada (antigüedad de la web y espera tras fallos).
   workflow_dispatch:
     inputs:
       force_tune:
         description: 'Forzar una ronda de autoajuste aunque la última tenga menos de 7 días'
         type: boolean
         default: false
+      origen:
+        description: 'Quién la lanza: «manual» siempre compila; «latido» (el workflow futstat-heartbeat.yml) pasa por la puerta como una programada'
+        type: choice
+        options:
+          - manual
+          - latido
+        default: manual
   # Redespliegue automático cuando cambia el código del proyecto o este workflow.
   push:
     branches: [main]
@@ -68,43 +82,72 @@ on:
 permissions: {}
 
 # Una sola publicación a la vez. No se cancela la que está en curso para no
-# dejar a medias una descarga larga ni un despliegue.
+# dejar a medias una descarga larga ni un despliegue. GitHub deja como mucho una
+# pendiente y cancela las demás (aparecen como "cancelled").
 concurrency:
   group: futstat-pages
   cancel-in-progress: false
 
 jobs:
-  # Puerta de frescura: en las ejecuciones programadas solo se compila si la web
-  # publicada tiene 50 minutos o más (o si no se puede leer su meta.json), o si el
-  # último despliegue de Pages es de un commit distinto del actual de main. Esto
-  # último recupera los push que la concurrencia cancela: un push que llega mientras
-  # otra ejecución compila queda pendiente, y el siguiente disparo programado lo
-  # sustituye (GitHub solo deja una ejecución pendiente por grupo). Las ejecuciones
-  # manuales y los push siempre compilan. Sin checkout; solo lee un JSON público de
-  # la propia web y la lista de despliegues del repositorio (deployments: read).
+  # Puerta. En las ejecuciones AUTOMÁTICAS (cron de respaldo y latido) solo se compila si
+  # la web publicada tiene 50 minutos o más (o si no se puede leer su meta.json), o si el
+  # último despliegue de Pages es de un commit distinto del actual de main (recupera los
+  # push que la concurrencia cancela: un push que llega mientras otra ejecución compila
+  # queda pendiente y la siguiente ejecución lo sustituye). Además, ESPERA TRAS FALLOS:
+  # si las últimas compilaciones de este mismo commit fallaron (k seguidas), no se vuelve a
+  # compilar hasta que pasen 30 min · 2^(k-1) desde el inicio del último fallo (como mucho
+  # 6 h); así un fallo persistente (auditoría, tests, Pages caído...) no repite una
+  # compilación completa (descarga de ESPN, caché, correo de fallo) cada media hora.
+  # Cuentan solo las ejecuciones cuyo job build o deploy falló: las que la puerta dejó sin
+  # compilar, las canceladas y las que solo fallaron en el autoajuste no cuentan, y un
+  # commit nuevo reinicia la cuenta. Si la API no responde, se compila (como antes).
+  # Las ejecuciones manuales (origen=manual) y los push siempre compilan.
+  # Sin checkout; solo lee un JSON público de la propia web, la lista de despliegues
+  # (deployments: read) y el historial de ejecuciones de este workflow (actions: read).
   gate:
     name: ¿Toca actualizar?
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       deployments: read
+      actions: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
-      - name: Comprobar la antigüedad de la web publicada
+      - name: Comprobar la antigüedad de la web publicada y los fallos recientes
         id: decide
         env:
           EVENT_NAME: ${{ github.event_name }}
+          ORIGEN: ${{ inputs.origen }}
           PAGES_OWNER: ${{ github.repository_owner }}
           PAGES_REPO: ${{ github.event.repository.name }}
           MIN_INTERVAL_MINUTES: '50'
+          WORKFLOW_FILE: futstat-daily.yml
+          # Nombres exactos de los jobs build y deploy (los usa la espera tras fallos).
+          BUILD_JOB: 'Datos, modelos y compilación'
+          DEPLOY_JOB: 'Publicar en GitHub Pages'
+          BACKOFF_BASE_MINUTES: '30'
+          BACKOFF_MAX_MINUTES: '360'
+          # Margen para que la espera del latido (30 min desde la creación de la última
+          # ejecución) y la de la puerta (desde su inicio) no se pisen por segundos.
+          BACKOFF_SLACK_MINUTES: '3'
+          # Ejecuciones con éxito más cortas que esto: solo pasó la puerta (no se consultan sus jobs).
+          SHORT_RUN_SECONDS: '300'
+          # Consultas de jobs como mucho por decisión (ejecuciones que pudieron compilar).
+          MAX_JOB_QUERIES: '20'
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$EVENT_NAME" != "schedule" ]; then
+          # Automáticas: el cron de respaldo y el latido (workflow_dispatch con origen=latido).
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            origin="programada"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ORIGEN" = "latido" ]; then
+            origin="latido"
+          else
             echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "Ejecución $EVENT_NAME: se compila siempre." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Ejecución $EVENT_NAME (no automática): se compila siempre." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
           # En algunos eventos programados el payload no trae el repositorio: se usa GITHUB_REPOSITORY (dueño/nombre).
           repo="${PAGES_REPO:-${GITHUB_REPOSITORY#*/}}"
           # Parámetro único para no recibir una copia antigua de la caché de Pages (max-age 10 min).
@@ -124,13 +167,17 @@ jobs:
           fi
           run="${verdict%% *}"
           [ "$run" = "true" ] || run="false"
+          case "$verdict" in
+            "true sin-lectura"|"true generatedAt-ilegible"|"true error-al-leer")
+              echo "::warning title=meta.json ilegible::No se pudo leer generatedAt de data/meta.json en la web publicada (${verdict#* }): se compila. El latido, mientras tanto, lanza como mucho una actualización por hora (cuenta desde la última ejecución)." ;;
+          esac
           # Web reciente pero de otro commit (un push cancelado mientras otra ejecución
           # compilaba): se compila. Si la API no responde, solo cuenta la antigüedad.
           code="mismo-commit"
           if [ "$run" = "false" ]; then
             deployed="$(curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
               -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/deployments?environment=github-pages&per_page=1" \
+              "$api/deployments?environment=github-pages&per_page=1" \
               | node -e '
                 let s = "";
                 process.stdin.on("data", (d) => (s += d)).on("end", () => {
@@ -146,8 +193,97 @@ jobs:
               code="commit-nuevo-${GITHUB_SHA:0:7}-publicado-${deployed:0:7}"
             fi
           fi
+          # Espera tras fallos: ejecuciones terminadas de esta rama y de este commit, de la más
+          # reciente a la más antigua; para cada una, el resultado de sus jobs build y deploy:
+          # "fallo", "ok" (se deja de contar) u "omitida" (la puerta no compiló, cancelada...: no
+          # cuenta). Las omitidas NO ocupan sitio: mientras dura la espera, el latido lanza una
+          # ejecución cada 30 min que la puerta termina en segundos, y con una ventana fija de N
+          # ejecuciones la cuenta nunca pasaría de 2-3 fallos. Las terminadas con éxito en menos de
+          # SHORT_RUN_SECONDS (solo la puerta; un build y despliegue reales tardan más de 10 min)
+          # se descartan sin consultar sus jobs; del resto se consultan como mucho MAX_JOB_QUERIES.
+          backoff="sin-consultar"
+          if [ "$run" = "true" ]; then
+            backoff="historial-desconocido"
+            if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
+                -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                -o "$RUNNER_TEMP/runs.json" "$api/actions/workflows/$WORKFLOW_FILE/runs?status=completed&per_page=100"; then
+              candidates="$(node -e '
+                const fs = require("fs");
+                const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                if (!j || !Array.isArray(j.workflow_runs)) process.exit(3);
+                const runs = j.workflow_runs
+                  .filter((r) => r && r.head_branch === process.env.GITHUB_REF_NAME && String(r.id) !== process.env.GITHUB_RUN_ID && Number.isFinite(Date.parse(r.created_at)))
+                  .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+                const short = Number(process.env.SHORT_RUN_SECONDS) * 1000;
+                const max = Number(process.env.MAX_JOB_QUERIES);
+                const out = [];
+                for (const r of runs) {
+                  if (!["success", "failure", "timed_out"].includes(r.conclusion)) continue;
+                  if (r.head_sha !== process.env.GITHUB_SHA) break;
+                  const t = Date.parse(r.run_started_at || r.created_at);
+                  if (!Number.isSafeInteger(r.id) || !Number.isFinite(t)) continue;
+                  // Éxito en pocos segundos: la puerta no compiló (omitida, sin consultar sus jobs).
+                  const end = Date.parse(r.updated_at);
+                  if (r.conclusion === "success" && Number.isFinite(end) && end - t >= 0 && end - t < short) continue;
+                  out.push(r.id + " " + Math.floor(t / 1000) + " " + r.conclusion);
+                  if (out.length >= max) break;
+                }
+                console.log(out.join("\n"));
+              ' "$RUNNER_TEMP/runs.json")" || candidates="error"
+              if [ "$candidates" != "error" ]; then
+                fails=0
+                last=""
+                unknown=""
+                while read -r -u 3 id started conclusion; do
+                  [ -n "$id" ] || continue
+                  if ! curl -fsSL --max-time 15 --retry 1 --retry-delay 3 \
+                      -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                      -o "$RUNNER_TEMP/jobs.json" "$api/actions/runs/$id/jobs?per_page=50"; then
+                    unknown="1"
+                    break
+                  fi
+                  cls="$(node -e '
+                    const fs = require("fs");
+                    const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                    if (!j || !Array.isArray(j.jobs)) process.exit(3);
+                    const runFailed = process.argv[2] === "failure" || process.argv[2] === "timed_out";
+                    const find = (n) => j.jobs.find((x) => x && x.name === n);
+                    const b = find(process.env.BUILD_JOB);
+                    const d = find(process.env.DEPLOY_JOB);
+                    // Un job "cancelled" dentro de una ejecución fallida es un job que agotó su tiempo.
+                    const failed = (x) => !!x && (x.conclusion === "failure" || x.conclusion === "timed_out" || (runFailed && x.conclusion === "cancelled"));
+                    if (failed(b) || (b && b.conclusion === "success" && failed(d))) console.log("fallo");
+                    else if (b && b.conclusion === "success" && d && d.conclusion === "success") console.log("ok");
+                    else console.log("omitida");
+                  ' "$RUNNER_TEMP/jobs.json" "$conclusion")" || { unknown="1"; break; }
+                  if [ "$cls" = "ok" ]; then
+                    break
+                  elif [ "$cls" = "fallo" ]; then
+                    fails=$((fails + 1))
+                    [ -n "$last" ] || last="$started"
+                    [ "$fails" -lt 5 ] || break
+                  fi
+                done 3<<< "$candidates"
+                if [ -z "$unknown" ]; then
+                  if [ "$fails" -eq 0 ]; then
+                    backoff="sin-fallos-recientes"
+                  else
+                    wait=$(( BACKOFF_BASE_MINUTES << (fails - 1) ))
+                    [ "$wait" -le "$BACKOFF_MAX_MINUTES" ] || wait="$BACKOFF_MAX_MINUTES"
+                    since=$(( ($(date -u +%s) - last) / 60 ))
+                    if [ $(( since + BACKOFF_SLACK_MINUTES )) -lt "$wait" ]; then
+                      run="false"
+                      backoff="espera-tras-${fails}-fallos-${since}-de-${wait}-min"
+                    else
+                      backoff="${fails}-fallos-espera-cumplida-${since}-de-${wait}-min"
+                    fi
+                  fi
+                fi
+              fi
+            fi
+          fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "Publicación anterior: ${verdict#* } (umbral ${MIN_INTERVAL_MINUTES} min), ${code} → compilar: $run" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Ejecución $origin. Publicación anterior: ${verdict#* } (umbral ${MIN_INTERVAL_MINUTES} min), ${code}, fallos: ${backoff} → compilar: $run" | tee -a "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Datos, modelos y compilación
@@ -155,12 +291,23 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Solo lectura del repositorio (la caché de Actions no necesita permisos del token).
+    # Lectura del repositorio y de Actions (lista de ejecuciones y artefactos: copias de
+    # seguridad del almacén y reintentos del autoajuste). La caché de Actions no necesita
+    # permisos del token.
     permissions:
       contents: read
+      actions: read
     outputs:
-      # "true" si conviene lanzar el job de autoajuste (prefiltro barato del paso 17).
+      # "true" si conviene lanzar el job de autoajuste (prefiltro barato del paso 18).
       tune-due: ${{ steps.tune-due.outputs.due }}
+      # Clave (exacta) del almacén tras el build y su hora: el job promote la usa para
+      # guardarlo como -b solo si el despliegue sale bien. Las salidas se conservan al
+      # relanzar solo los jobs fallidos, así que promote la encuentra en cualquier intento.
+      built-key: ${{ steps.built.outputs.key }}
+      built-at: ${{ steps.built.outputs.at }}
+      # Hora de inicio del build (segundos Unix): promote y learn solo se niegan a guardar si
+      # otra ejecución creó una caché del almacén DESPUÉS de este instante.
+      started-at: ${{ steps.started.outputs.at }}
     defaults:
       run:
         # Todos los comandos `run` se ejecutan dentro del proyecto.
@@ -172,6 +319,12 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+
+      # 1b. Hora de inicio del build (salida started-at; ver promote). Después del checkout: los
+      #     `run` de este job se ejecutan dentro de futstat/.
+      - name: Hora de inicio del build
+        id: started
+        run: echo "at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
 
       # 2. Node 22 con caché de npm basada en el lockfile del proyecto.
       - name: Preparar Node.js 22
@@ -192,7 +345,10 @@ jobs:
       #    anterior. Así solo se descargan partidos y resúmenes nuevos, se conserva
       #    el histórico de cuotas (movimiento de líneas) y la pasada es mucho más rápida.
       #    La clave es única por ejecución E INTENTO (un "Re-run" también guarda lo que
-      #    descarga); restore-keys toma la más reciente.
+      #    descarga); restore-keys toma la más reciente con el prefijo futstat-store-
+      #    (la del paso 9, la -b de promote o la -t de learn; nunca la futstat-built-
+      #    del paso 17, que puede no haberse publicado). Si la restauración falla o no
+      #    encuentra nada, se reintenta una vez tras 45 s.
       - name: Restaurar caché del almacén de datos
         id: restore-store
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -201,6 +357,152 @@ jobs:
           key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             futstat-store-
+      # Pausa antes del reintento: un fallo pasajero del servicio de caché suele durar más que
+      # los ~60 s de reintentos internos de la action.
+      - name: Esperar antes de reintentar la restauración
+        if: steps.restore-store.outputs.cache-matched-key == ''
+        run: sleep 45
+      - name: Reintentar la restauración de la caché
+        id: restore-store-retry
+        if: steps.restore-store.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: futstat/data-store
+          key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            futstat-store-
+
+      # 4b. Copias de seguridad del almacén disponibles (artefactos futstat-data-store-*
+      #     de ejecuciones de main de este repositorio, sin caducar, de la más reciente a
+      #     la más antigua) y si ya hay una de hoy (UTC). Solo lectura (actions: read).
+      - name: Listar las copias de seguridad del almacén
+        id: backups
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_BRANCH: main
+        run: |
+          list="$RUNNER_TEMP/backups.tsv"
+          : > "$list"
+          ok="false"
+          today=""
+          if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              -o "$RUNNER_TEMP/artifacts.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100"; then
+            if today="$(node -e '
+              const fs = require("fs");
+              const [file, out, day, branch] = process.argv.slice(1);
+              const j = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (!j || !Array.isArray(j.artifacts)) process.exit(3);
+              const list = j.artifacts
+                .filter((a) => {
+                  const w = (a && a.workflow_run) || {};
+                  return a && a.expired === false && Number.isSafeInteger(a.id) && /^futstat-data-store-[0-9]+(-[0-9]+)?$/.test(a.name) &&
+                    Number.isFinite(Date.parse(a.created_at)) && w.head_branch === branch &&
+                    (w.head_repository_id === undefined || w.head_repository_id === w.repository_id);
+                })
+                .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+              const isoOf = (a) => new Date(Date.parse(a.created_at)).toISOString();
+              fs.writeFileSync(out, list.map((a) => a.id + "\t" + a.name + "\t" + isoOf(a) + "\n").join(""));
+              console.log(list.some((a) => isoOf(a).slice(0, 10) === day) ? "si" : "no");
+            ' "$RUNNER_TEMP/artifacts.json" "$list" "$(date -u +%F)" "$BACKUP_BRANCH")"; then
+              ok="true"
+            else
+              : > "$list"
+              today=""
+            fi
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          echo "today=$today" >> "$GITHUB_OUTPUT"
+          if [ "$ok" = "true" ]; then
+            echo "Copias de seguridad del almacén disponibles: $(wc -l < "$list"); ¿alguna de hoy?: $today"
+          else
+            echo "No se pudo leer la lista de copias de seguridad del almacén."
+          fi
+
+      # 4c. Si la caché no devolvió nada, primero se distingue POR QUÉ: la action trata igual
+      #     un fallo del servicio de caché que una caché que no existe. Si la lista de cachés
+      #     (actions: read) todavía tiene alguna futstat-store- de esta rama (o de main), o no
+      #     se puede consultar, es un fallo pasajero: el job falla en rojo SIN guardar nada (la
+      #     próxima ejecución lo reintenta) en vez de restaurar una copia de hasta un día y
+      #     convertirla en la caché más reciente (se perderían para siempre las predicciones
+      #     registradas desde esa copia). Solo si la caché de verdad no existe (expulsada tras
+      #     7 días sin uso o borrada) NO se empieza de cero: se restaura la copia de seguridad
+      #     más reciente (como mucho de ayer) que pase check-store, probando hasta 3. Solo si no
+      #     existe ninguna copia (primera ejecución) se sigue con el almacén vacío, con un aviso
+      #     bien visible. Si no se puede consultar la lista de copias o ninguna sirve, el job
+      #     falla en rojo sin guardar nada.
+      - name: Restaurar la última copia de seguridad si no hay caché
+        id: backup-restore
+        if: steps.restore-store.outputs.cache-matched-key == '' && steps.restore-store-retry.outputs.cache-matched-key == ''
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIST_OK: ${{ steps.backups.outputs.ok }}
+          DEFAULT_REF: refs/heads/main
+        run: |
+          list="$RUNNER_TEMP/backups.tsv"
+          # ¿Existe todavía alguna caché del almacén? Entonces la restauración falló por el servicio.
+          caches="error"
+          if curl -fsSL --max-time 20 --retry 2 --retry-delay 5 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              -o "$RUNNER_TEMP/store-caches.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/caches?key=futstat-store-&per_page=100"; then
+            caches="$(node -e '
+              const fs = require("fs");
+              const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              if (!j || !Array.isArray(j.actions_caches)) process.exit(3);
+              const refs = new Set([process.env.GITHUB_REF, process.env.DEFAULT_REF]);
+              console.log(j.actions_caches.filter((x) => x && typeof x.key === "string" && x.key.startsWith("futstat-store-") && (!x.ref || refs.has(x.ref))).length);
+            ' "$RUNNER_TEMP/store-caches.json")" || caches="error"
+          fi
+          case "$caches" in
+            0) echo "No queda ninguna caché futstat-store-: se busca la copia de seguridad más reciente." ;;
+            ''|*[!0-9]*)
+              echo "::error title=Caché del almacén no disponible::La restauración de la caché no devolvió nada y no se pudo comprobar si la caché existe. No se restaura una copia de seguridad (podría ser de hace casi un día) ni se guarda nada; la próxima ejecución lo reintenta."
+              exit 1 ;;
+            *)
+              echo "::error title=Caché del almacén no disponible::La restauración de la caché falló, pero hay ${caches} cachés futstat-store- en la lista: es un fallo del servicio de caché. No se restaura una copia de seguridad (se perdería lo registrado desde ella) ni se guarda nada; la próxima ejecución lo reintenta. Si se repite durante horas, borra las cachés futstat-store-* dañadas en Actions → Caches."
+              exit 1 ;;
+          esac
+          if [ "$LIST_OK" != "true" ]; then
+            echo "::error title=Sin caché del almacén::No hay caché del almacén y no se pudo consultar la lista de copias de seguridad. No se compila sobre un almacén vacío (se perderían el registro en vivo y el autoajuste); la próxima ejecución lo reintenta."
+            exit 1
+          fi
+          if [ ! -s "$list" ]; then
+            rm -rf data-store
+            echo "::warning title=Almacén vacío: se empieza de cero::No hay caché del almacén ni ninguna copia de seguridad (futstat-data-store-*). Se descarga todo de nuevo y el registro en vivo y el autoajuste empiezan de cero."
+            echo "**Aviso:** sin caché ni copia de seguridad del almacén; se empieza de cero." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          restored=""
+          n=0
+          while IFS="$(printf '\t')" read -r -u 3 id name created; do
+            [ -n "$id" ] || continue
+            n=$((n + 1))
+            [ "$n" -le 3 ] || break
+            rm -rf data-store "$RUNNER_TEMP/backup.zip"
+            # La API responde con una redirección a un almacén externo: curl -L la sigue y no
+            # reenvía la cabecera Authorization a otro dominio.
+            if curl -fsSL --max-time 600 --retry 2 --retry-delay 5 \
+                -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                -o "$RUNNER_TEMP/backup.zip" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+              && mkdir -p data-store \
+              && unzip -q -o "$RUNNER_TEMP/backup.zip" -d data-store \
+              && ls data-store/*.json > /dev/null 2>&1 \
+              && npx tsx scripts/check-store.ts check data-store; then
+              restored="$name ($created)"
+              break
+            fi
+            echo "::warning title=Copia de seguridad descartada::No se pudo descargar o validar la copia $name; se prueba la anterior."
+          done 3< "$list"
+          rm -f "$RUNNER_TEMP/backup.zip"
+          if [ -z "$restored" ]; then
+            rm -rf data-store
+            echo "::error title=Copias de seguridad inservibles::No hay caché del almacén y ninguna de las copias de seguridad más recientes se pudo restaurar. No se compila sobre un almacén vacío; la próxima ejecución lo reintenta (si las copias están dañadas, bórralas en Actions)."
+            exit 1
+          fi
+          echo "::warning title=Almacén restaurado desde una copia de seguridad::No queda ninguna caché del almacén (expulsada o borrada): se ha restaurado la copia $restored. Lo registrado después de esa copia se ha perdido."
+          echo "**Aviso:** almacén restaurado desde la copia de seguridad $restored." >> "$GITHUB_STEP_SUMMARY"
 
       # 5. Resumen del almacén restaurado (partidos, jugadores y filas por competición)
       #    para detectar en el paso 8 una descarga que lo vacíe o lo recorte.
@@ -241,10 +543,10 @@ jobs:
 
       # 9. Guarda el almacén en caché justo después de comprobarlo (aunque falle un
       #    paso posterior, lo descargado no se pierde para la próxima ejecución).
-      #    Solo si el almacén pasó la comprobación. Si el build termina bien, el paso 17
-      #    guarda otra copia (sufijo -b) que incluye además el registro en vivo
-      #    (data-store/ledger) escrito por data:build; la siguiente ejecución restaura
-      #    siempre la clave futstat-store- más reciente.
+      #    Solo si el almacén pasó la comprobación. Esta copia NO lleva lo que escribe
+      #    data:build en el registro en vivo: eso se guarda aparte (paso 17) y solo pasa a
+      #    ser la caché que restaura la siguiente ejecución si el despliegue sale bien
+      #    (job promote, clave -b).
       - name: Guardar caché del almacén de datos
         if: always() && steps.store-check.outcome == 'success' && steps.restore-store.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -252,29 +554,42 @@ jobs:
           path: futstat/data-store
           key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}
 
-      # 9b. Copia de seguridad semanal del almacén como artefacto (90 días): las pasadas
-      #     programadas de los lunes entre 00:00 y 05:59 UTC (hasta ~6; una ventana de
-      #     6 h porque GitHub puede saltarse muchos disparos: el 2-dic-2026 solo hubo 2
-      #     en todo el día) y las ejecuciones manuales. La caché de
-      #     Actions se expulsa tras 7 días sin uso; el histórico de cuotas, los resúmenes
-      #     antiguos, el registro en vivo (ledger/) y el estado del autoajuste (learning/)
-      #     no se pueden volver a generar. Restaurar: descargar el artefacto
-      #     "futstat-data-store-…" de la ejecución y copiar su contenido (con las carpetas
-      #     ledger/ y learning/) en futstat/data-store/ (ver README, "Copia de seguridad del almacén").
-      - name: Decidir copia semanal del almacén
-        id: weekly
+      # 9b. Copia de seguridad DIARIA del almacén como artefacto (35 días): la primera
+      #     ejecución que compila después de las 00:00 UTC (si la lista de copias no se
+      #     puede leer, también) y cada ejecución manual. La caché de Actions se expulsa
+      #     tras 7 días sin uso; el histórico de cuotas, los resúmenes antiguos, el registro
+      #     en vivo (ledger/) y el estado del autoajuste (learning/) no se pueden volver a
+      #     generar. Si la caché falta, el paso 4c restaura automáticamente la copia más
+      #     reciente; en local: descargar el artefacto "futstat-data-store-…" y copiar su
+      #     contenido (con las carpetas ledger/ y learning/) en futstat/data-store/.
+      - name: Decidir la copia diaria del almacén
+        id: daily
         if: always() && steps.store-check.outcome == 'success'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ORIGEN: ${{ inputs.origen }}
+          HAS_TODAY: ${{ steps.backups.outputs.today }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || { [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$(date -u +%u)" = "1" ] && [ "$(date -u +%-H)" -lt 6 ]; }; then
-            echo "backup=true" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ORIGEN" != "latido" ]; then
+            backup="true"
+            why="ejecución manual"
+          elif [ "$HAS_TODAY" = "si" ]; then
+            backup="false"
+            why="ya hay una copia de hoy (UTC)"
+          elif [ "$HAS_TODAY" = "no" ]; then
+            backup="true"
+            why="primera copia del día (UTC)"
           else
-            echo "backup=false" >> "$GITHUB_OUTPUT"
+            backup="true"
+            why="no se pudo comprobar si ya hay una copia de hoy"
           fi
-      - name: Guardar copia semanal del almacén (artefacto)
-        if: always() && steps.weekly.outputs.backup == 'true'
+          echo "backup=$backup" >> "$GITHUB_OUTPUT"
+          echo "Copia de seguridad del almacén: $backup ($why)."
+      - name: Guardar copia diaria del almacén (artefacto)
+        if: always() && steps.daily.outputs.backup == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: futstat-data-store-${{ github.run_id }}
+          name: futstat-data-store-${{ github.run_id }}-${{ github.run_attempt }}
           # Los almacenes por competición y las subcarpetas del aprendizaje continuo
           # (sin los *.json.bak temporales). La raíz común es futstat/data-store/,
           # así que el artefacto conserva ledger/ y learning/ como carpetas.
@@ -282,7 +597,7 @@ jobs:
             futstat/data-store/*.json
             futstat/data-store/ledger/**
             futstat/data-store/learning/**
-          retention-days: 90
+          retention-days: 35
           if-no-files-found: ignore
 
       # 10. Ajusta los modelos y genera los JSON publicados en public/data/
@@ -366,12 +681,15 @@ jobs:
 
       # 17. data:build escribe el registro en vivo (data-store/ledger/: predicciones
       #     guardadas antes de cada partido, congeladas en el saque inicial y liquidadas
-      #     con el resultado). Se guarda en caché SOLO cuando todo lo anterior ha ido bien
-      #     (validación, tests, compilación, auditoría): así el registro refleja lo que se
-      #     publica. Antes, la misma comprobación del paso 8 (incluye ledger/ y learning/,
-      #     y que el registro no se recorte más del 25 %). Si esa comprobación falla se avisa
-      #     y no se guarda esta copia, pero se publica igualmente: la caché del paso 9
-      #     conserva lo descargado. Clave -b: la restaura el job "learn" de esta ejecución.
+      #     con el resultado, y la lista de builds). Si todo lo anterior ha ido bien
+      #     (validación, tests, compilación, auditoría) y el almacén pasa la misma
+      #     comprobación del paso 8 (incluye ledger/ y learning/, y que el registro no se
+      #     recorte más del 25 %), se guarda con la clave futstat-built-<ejecución>-<intento>,
+      #     que la siguiente ejecución NO restaura (su prefijo no es futstat-store-). Solo si
+      #     el despliegue sale bien, el job promote la vuelve a guardar como
+      #     futstat-store-…-b: así el registro solo recoge builds que de verdad se han
+      #     publicado. Si esa comprobación falla se avisa y no se guarda esta copia, pero se
+      #     publica igualmente: la caché del paso 9 conserva lo descargado.
       - name: Comprobar el almacén tras el build
         id: store-check-after
         if: steps.build-models.outcome == 'success' && steps.store-check.outcome == 'success'
@@ -380,23 +698,32 @@ jobs:
         run: npx tsx scripts/check-store.ts check --baseline="$RUNNER_TEMP/store-before.json"
       - name: Avisar si el almacén tras el build no pasó la comprobación
         if: steps.store-check-after.outcome == 'failure'
-        run: echo "::warning title=Registro en vivo no guardado::El almacén tras el build no pasó check-store; no se guarda en caché esta copia (la del paso 9 conserva los datos descargados)."
-      - name: Guardar caché del almacén tras el build (con el registro en vivo)
-        id: save-after-build
+        run: echo "::warning title=Registro en vivo no guardado::El almacén tras el build no pasó check-store; no se guarda esta copia (la del paso 9 conserva los datos descargados)."
+      - name: Clave del almacén tras el build
+        id: built
         if: steps.store-check-after.outcome == 'success'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "key=futstat-built-${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+      - name: Guardar el almacén tras el build (pendiente de publicar)
+        id: save-after-build
+        if: steps.built.outcome == 'success'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: futstat/data-store
-          key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}-b
+          key: ${{ steps.built.outputs.key }}
 
       # 18. Prefiltro barato del autoajuste semanal (la decisión real la toma
       #     `npm run learn:tune` en el job "learn"): solo se lanza ese job si la última
       #     ronda de data-store/learning/tuning-log.json tiene 7 días o más (la misma regla
       #     que el script, que se ejecuta después y por tanto nunca ve menos días), si no
       #     hay rondas o no se pueden leer, o si se pidió forzarla en una ejecución manual.
-      #     El resto de pasadas horarias no gastan un runner en él (con un margen menor
-      #     que 7 días se lanzaría cada hora un job que no hace nada y que retrasa la
-      #     siguiente publicación).
+      #     Si el job learn FALLÓ en las últimas 24 h, no se relanza tras cada build (cada
+      #     intento ocupa el turno de publicación): se reintenta pasadas 24 h, salvo que se
+      #     fuerce. El resto de pasadas horarias no gastan un runner en él.
       #     La entrada force_tune la controla quien lanza el workflow: va por env y se
       #     compara literalmente con "true".
       - name: Decidir si toca el autoajuste
@@ -404,6 +731,10 @@ jobs:
         if: steps.save-after-build.outcome == 'success'
         env:
           FUTSTAT_FORCE_TUNE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_tune }}
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_FILE: futstat-daily.yml
+          LEARN_JOB: 'Autoajuste semanal'
+          LEARN_RETRY_HOURS: '24'
         run: |
           if [ "$FUTSTAT_FORCE_TUNE" = "true" ]; then
             echo "due=true" >> "$GITHUB_OUTPUT"
@@ -426,8 +757,57 @@ jobs:
           ')" || verdict="true error-al-leer"
           due="${verdict%% *}"
           [ "$due" = "true" ] || due="false"
+          retry="sin-fallos-recientes"
+          if [ "$due" = "true" ]; then
+              # ¿Falló el job learn en las últimas LEARN_RETRY_HOURS horas? (todas las ejecuciones
+            # fallidas de la ventana → sus jobs, hasta encontrarlo). Si la API no responde, se lanza.
+            retry="historial-desconocido"
+            if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
+                -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                -o "$RUNNER_TEMP/failed-runs.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_FILE/runs?status=failure&per_page=50"; then
+              ids="$(node -e '
+                const fs = require("fs");
+                const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                if (!j || !Array.isArray(j.workflow_runs)) process.exit(3);
+                const since = Date.now() - Number(process.argv[2]) * 3600000;
+                // Todas las fallidas de la ventana (no solo las más recientes): fallos posteriores del
+                // build o del despliegue no deben ocultar un fallo de learn anterior.
+                const ids = j.workflow_runs
+                  .filter((r) => r && Number.isSafeInteger(r.id) && Date.parse(r.updated_at || r.created_at) >= since)
+                  .map((r) => r.id);
+                console.log(ids.join("\n"));
+              ' "$RUNNER_TEMP/failed-runs.json" "$LEARN_RETRY_HOURS")" || ids="error"
+              if [ "$ids" != "error" ]; then
+                retry="sin-fallos-recientes"
+                while read -r -u 3 id; do
+                  [ -n "$id" ] || continue
+                  if ! curl -fsSL --max-time 15 --retry 1 --retry-delay 3 \
+                      -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                      -o "$RUNNER_TEMP/learn-jobs.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=50"; then
+                    retry="historial-desconocido"
+                    break
+                  fi
+                  hit="$(node -e '
+                    const fs = require("fs");
+                    const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                    if (!j || !Array.isArray(j.jobs)) process.exit(3);
+                    const since = Date.now() - Number(process.argv[2]) * 3600000;
+                    // En una ejecución fallida, "cancelled" es un job que agotó su tiempo.
+                    const l = j.jobs.find((x) => x && x.name === process.env.LEARN_JOB && ["failure", "timed_out", "cancelled"].includes(x.conclusion));
+                    const t = l ? Date.parse(l.completed_at || l.started_at) : NaN;
+                    console.log(Number.isFinite(t) && t >= since ? ((Date.now() - t) / 3600000).toFixed(1) : "");
+                  ' "$RUNNER_TEMP/learn-jobs.json" "$LEARN_RETRY_HOURS")" || { retry="historial-desconocido"; break; }
+                  if [ -n "$hit" ]; then
+                    due="false"
+                    retry="último-intento-fallido-hace-${hit}-h"
+                    break
+                  fi
+                done 3<<< "$ids"
+              fi
+            fi
+          fi
           echo "due=$due" >> "$GITHUB_OUTPUT"
-          echo "Autoajuste: última ronda ${verdict#* } → lanzar el job learn: $due" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Autoajuste: última ronda ${verdict#* }, ${retry} (reintento tras ${LEARN_RETRY_HOURS} h) → lanzar el job learn: $due" | tee -a "$GITHUB_STEP_SUMMARY"
 
   deploy:
     name: Publicar en GitHub Pages
@@ -457,27 +837,136 @@ jobs:
         timeout-minutes: 10
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
+  # Solo después de publicar con éxito: el almacén tras el build (con lo que data:build
+  # escribió en el registro en vivo) pasa a ser la caché que restaura la siguiente
+  # ejecución (clave futstat-store-<ejecución>-<intento>-b). Si el despliegue falla, este
+  # job no se ejecuta y la siguiente ejecución parte de la caché del paso 9 (con los datos
+  # descargados, sin las escrituras del build que no se publicó).
+  # Antes de guardar comprueba que la caché futstat-store- más reciente de esta rama es de
+  # ESTA ejecución o anterior al inicio de este build (si falta la del paso 9 de esta
+  # ejecución, la más reciente es la de la anterior y guardar no hace retroceder nada): si se
+  # relanza el despliegue horas después, cuando ya hay ejecuciones posteriores, guardar este
+  # almacén antiguo como el más reciente haría retroceder el histórico de cuotas y el
+  # registro (si la API no responde, solo se guarda si el build terminó hace menos de 30 min).
+  # Sin checkout ni Node del proyecto.
+  promote:
+    name: Guardar el registro publicado
+    needs: [build, deploy]
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.built-key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Solo leer la lista de cachés (la caché de Actions en sí no necesita permisos del token).
+    permissions:
+      actions: read
+    outputs:
+      store-key: ${{ steps.key.outputs.key }}
+      promoted-at: ${{ steps.key.outputs.at }}
+    steps:
+      - name: Recuperar el almacén de este build
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: futstat/data-store
+          key: ${{ needs.build.outputs.built-key }}
+          fail-on-cache-miss: true
+
+      - name: ¿Sigue siendo el almacén más reciente?
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWN_PREFIX: futstat-store-${{ github.run_id }}-
+          STAMP: ${{ needs.build.outputs.built-at }}
+          STARTED: ${{ needs.build.outputs.started-at }}
+          MAX_AGE_MINUTES: '30'
+        run: |
+          ok="false"
+          newest=""
+          if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              -o "$RUNNER_TEMP/caches.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/caches?key=futstat-store-&ref=$GITHUB_REF&sort=created_at&direction=desc&per_page=10"; then
+            newest="$(node -e '
+              const fs = require("fs");
+              const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              if (!j || !Array.isArray(j.actions_caches)) process.exit(3);
+              const c = j.actions_caches
+                .filter((x) => x && typeof x.key === "string" && /^futstat-store-[A-Za-z0-9.-]+$/.test(x.key) && (!x.ref || x.ref === process.env.GITHUB_REF) && Number.isFinite(Date.parse(x.created_at)))
+                .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+              console.log(c ? c.key + " " + Math.floor(Date.parse(c.created_at) / 1000) : "-");
+            ' "$RUNNER_TEMP/caches.json")" || newest=""
+          fi
+          if [ -z "$newest" ]; then
+            age=""
+            case "$STAMP" in
+              ''|*[!0-9]*) ;;
+              *) age=$(( ($(date -u +%s) - STAMP) / 60 )) ;;
+            esac
+            if [ -n "$age" ] && [ "$age" -lt "$MAX_AGE_MINUTES" ]; then
+              ok="true"
+              echo "::warning title=Lista de cachés no disponible::No se pudo comprobar que no hay un almacén más reciente; se guarda porque el almacén es de hace ${age} min."
+            else
+              echo "::warning title=Almacén no guardado::No se pudo comprobar que no hay un almacén más reciente y este no es de los últimos ${MAX_AGE_MINUTES} min: no se guarda para no hacer retroceder el almacén."
+            fi
+          else
+            key="${newest%% *}"
+            created="${newest#* }"
+            [ "$created" != "$newest" ] || created=""
+            case "$created" in ''|*[!0-9]*) created="" ;; esac
+            case "$STARTED" in ''|*[!0-9]*) started="" ;; *) started="$STARTED" ;; esac
+            if [ "$newest" = "-" ] || [ "${key#"$OWN_PREFIX"}" != "$key" ]; then
+              ok="true"
+              echo "El almacén más reciente es de esta ejecución (${key}): se guarda."
+            elif [ -n "$created" ] && [ -n "$started" ] && [ "$created" -lt "$started" ]; then
+              # Falta la caché de esta ejecución (p. ej. el paso 9 no se pudo guardar): la más reciente es
+              # de antes de que empezara este build, así que guardar este no hace retroceder nada.
+              ok="true"
+              echo "La caché más reciente (${key}) es anterior al inicio de este build: se guarda."
+            else
+              echo "::warning title=Almacén no guardado::Ya hay un almacén más reciente de otra ejecución (${key}). Guardar este haría retroceder el histórico de cuotas y el registro en vivo, así que no se guarda."
+            fi
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+      - name: Clave del almacén publicado
+        id: key
+        if: steps.newest.outputs.ok == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "key=futstat-store-${RUN_ID}-${RUN_ATTEMPT}-b" >> "$GITHUB_OUTPUT"
+          echo "at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Guardar el almacén publicado (clave -b)
+        if: steps.key.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: futstat/data-store
+          key: ${{ steps.key.outputs.key }}
+
   # Autoajuste semanal campeón/aspirante (pipeline/learning/autotune.ts, regla
   # pre-registrada): prueba cada semana un turno de parámetros del modelo y solo adopta
   # un cambio cuando la evidencia estadística dice que mejora las predicciones (IC del
   # bootstrap por días en la ventana de selección y confirmación en la ventana fresca).
-  # Se ejecuta DESPUÉS de publicar, para no retrasar la web, y solo en main (en otras
-  # ramas deploy se omite y este job también). Solo arranca cuando el prefiltro del
-  # build (paso 18) dice que puede tocar ronda; `npm run learn:tune` decide de verdad
-  # y sale con 0 si no toca o no adopta nada. continue-on-error: un fallo aquí se ve en
-  # rojo en el job pero nunca bloquea ni deshace la publicación. Los parámetros nuevos
-  # se guardan en la caché del almacén (clave -t, la más reciente) y se aplican en la
-  # siguiente publicación (data:build lee data-store/learning/params.json).
+  # Se ejecuta DESPUÉS de publicar y de guardar el almacén publicado (job promote), solo
+  # en main y solo cuando el prefiltro del build (paso 18) dice que puede tocar ronda;
+  # `npm run learn:tune` decide de verdad y sale con 0 si no toca o no adopta nada.
+  # Restaura exactamente la caché que guardó promote (su clave llega como salida del job,
+  # que se conserva al relanzar jobs: funciona en cualquier intento).
+  # Si falla, la ejecución termina en ROJO (aviso por correo), pero la web ya está
+  # publicada; el prefiltro no lo vuelve a lanzar hasta pasadas 24 h (salvo force_tune).
+  # Los parámetros nuevos se guardan en la caché del almacén (clave -t, la más reciente)
+  # y se aplican en la siguiente publicación (data:build lee data-store/learning/params.json),
+  # salvo que entretanto otra ejecución haya guardado un almacén más reciente.
   learn:
     name: Autoajuste semanal
-    needs: [build, deploy]
-    if: github.ref == 'refs/heads/main' && needs.build.outputs.tune-due == 'true'
+    needs: [build, deploy, promote]
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.tune-due == 'true' && needs.promote.outputs.store-key != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    continue-on-error: true
-    # Solo lectura del repositorio (la caché de Actions no necesita permisos del token).
+    timeout-minutes: 35
+    # Lectura del repositorio y de la lista de cachés (la caché de Actions en sí no
+    # necesita permisos del token).
     permissions:
       contents: read
+      actions: read
     defaults:
       run:
         working-directory: futstat
@@ -498,20 +987,23 @@ jobs:
         timeout-minutes: 10
         run: npm ci --no-audit --no-fund
 
-      # Exactamente el almacén que guardó el build de esta ejecución (clave -b, con los
-      # datos con los que se acaba de publicar). Sin restore-keys: si no está, no se
-      # ajusta nada con un almacén distinto.
-      - name: Restaurar el almacén de este build
+      # Exactamente el almacén publicado que guardó promote (los datos con los que se acaba
+      # de publicar). Sin restore-keys: si no está, no se ajusta nada con un almacén distinto.
+      - name: Restaurar el almacén publicado de esta ejecución
         id: restore-built
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: futstat/data-store
-          key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}-b
+          key: ${{ needs.promote.outputs.store-key }}
           fail-on-cache-miss: false
 
-      - name: Avisar si falta el almacén
+      - name: Fallar si falta el almacén
         if: steps.restore-built.outputs.cache-hit != 'true'
-        run: echo "::warning title=Autoajuste omitido::No se encontró la caché del almacén de este build (futstat-store-…-b); no se ejecuta el autoajuste."
+        env:
+          STORE_KEY: ${{ needs.promote.outputs.store-key }}
+        run: |
+          echo "::error title=Autoajuste sin almacén::No se encontró la caché del almacén publicado (${STORE_KEY}); no se ejecuta el autoajuste. Se reintentará pasadas 24 h (o con una ejecución manual con force_tune)."
+          exit 1
 
       # Huella del estado del autoajuste antes de la ronda (para saber si cambió) y
       # resumen del almacén (para comprobarlo después igual que en el build).
@@ -528,25 +1020,34 @@ jobs:
           fi
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
+      # La ronda real dura 1-2 min: con 20 min de margen, un atasco no retiene el turno de
+      # publicación (concurrencia futstat-pages) más de lo imprescindible. El resumen se
+      # escribe también si falla.
       - name: Ejecutar el autoajuste (npm run learn:tune)
         id: tune
         if: steps.before.outcome == 'success'
-        timeout-minutes: 60
+        timeout-minutes: 20
         env:
           FUTSTAT_FORCE_TUNE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_tune }}
         run: |
-          set -o pipefail
+          args=()
           if [ "$FUTSTAT_FORCE_TUNE" = "true" ]; then
-            npm run learn:tune -- --force | tee "$RUNNER_TEMP/tune.log"
-          else
-            npm run learn:tune | tee "$RUNNER_TEMP/tune.log"
+            args=(-- --force)
           fi
+          set +e
+          npm run learn:tune "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/tune.log"
+          code="${PIPESTATUS[0]}"
+          set -e
           {
             echo "### Autoajuste"
+            if [ "$code" -ne 0 ]; then
+              echo "**El autoajuste falló (código $code).** Se reintentará pasadas 24 h."
+            fi
             echo '```'
-            grep -E '^(Autoajuste|AVISO)' "$RUNNER_TEMP/tune.log" | tail -n 5 || true
+            grep -E '^(Autoajuste|AVISO|ERROR)' "$RUNNER_TEMP/tune.log" | tail -n 5 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
 
       - name: ¿Cambió el estado del autoajuste?
         id: changed
@@ -574,11 +1075,140 @@ jobs:
         timeout-minutes: 5
         run: npx tsx scripts/check-store.ts check --baseline="$RUNNER_TEMP/learn-store-before.json"
 
+      # La misma comprobación que en promote: si otra ejecución ya guardó un almacén más
+      # reciente (por ejemplo, al relanzar este job días después), guardar este lo haría
+      # retroceder; la ronda se descarta y se repetirá en la próxima ejecución.
+      - name: ¿Sigue siendo el almacén más reciente?
+        id: newest
+        if: steps.learn-check.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWN_PREFIX: futstat-store-${{ github.run_id }}-
+          STAMP: ${{ needs.promote.outputs.promoted-at }}
+          STARTED: ${{ needs.build.outputs.started-at }}
+          MAX_AGE_MINUTES: '30'
+        run: |
+          ok="false"
+          newest=""
+          if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              -o "$RUNNER_TEMP/caches.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/caches?key=futstat-store-&ref=$GITHUB_REF&sort=created_at&direction=desc&per_page=10"; then
+            newest="$(node -e '
+              const fs = require("fs");
+              const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              if (!j || !Array.isArray(j.actions_caches)) process.exit(3);
+              const c = j.actions_caches
+                .filter((x) => x && typeof x.key === "string" && /^futstat-store-[A-Za-z0-9.-]+$/.test(x.key) && (!x.ref || x.ref === process.env.GITHUB_REF) && Number.isFinite(Date.parse(x.created_at)))
+                .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+              console.log(c ? c.key + " " + Math.floor(Date.parse(c.created_at) / 1000) : "-");
+            ' "$RUNNER_TEMP/caches.json")" || newest=""
+          fi
+          if [ -z "$newest" ]; then
+            age=""
+            case "$STAMP" in
+              ''|*[!0-9]*) ;;
+              *) age=$(( ($(date -u +%s) - STAMP) / 60 )) ;;
+            esac
+            if [ -n "$age" ] && [ "$age" -lt "$MAX_AGE_MINUTES" ]; then
+              ok="true"
+              echo "::warning title=Lista de cachés no disponible::No se pudo comprobar que no hay un almacén más reciente; se guarda porque el almacén es de hace ${age} min."
+            else
+              echo "::warning title=Almacén no guardado::No se pudo comprobar que no hay un almacén más reciente y este no es de los últimos ${MAX_AGE_MINUTES} min: no se guarda para no hacer retroceder el almacén."
+            fi
+          else
+            key="${newest%% *}"
+            created="${newest#* }"
+            [ "$created" != "$newest" ] || created=""
+            case "$created" in ''|*[!0-9]*) created="" ;; esac
+            case "$STARTED" in ''|*[!0-9]*) started="" ;; *) started="$STARTED" ;; esac
+            if [ "$newest" = "-" ] || [ "${key#"$OWN_PREFIX"}" != "$key" ]; then
+              ok="true"
+              echo "El almacén más reciente es de esta ejecución (${key}): se guarda."
+            elif [ -n "$created" ] && [ -n "$started" ] && [ "$created" -lt "$started" ]; then
+              # Falta la caché de esta ejecución (p. ej. el paso 9 no se pudo guardar): la más reciente es
+              # de antes de que empezara este build, así que guardar este no hace retroceder nada.
+              ok="true"
+              echo "La caché más reciente (${key}) es anterior al inicio de este build: se guarda."
+            else
+              echo "::warning title=Almacén no guardado::Ya hay un almacén más reciente de otra ejecución (${key}). Guardar este haría retroceder el histórico de cuotas y el registro en vivo, así que no se guarda."
+            fi
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
       # Clave -t: la más reciente, así que la siguiente ejecución parte de ella y su
       # build aplica los parámetros nuevos (y el registro de rondas queda conservado).
       - name: Guardar caché del almacén con la ronda
-        if: steps.learn-check.outcome == 'success'
+        if: steps.newest.outputs.ok == 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: futstat/data-store
           key: futstat-store-${{ github.run_id }}-${{ github.run_attempt }}-t
+
+  # Reactiva la cadena del latido (futstat-heartbeat.yml) si se ha roto, sin depender de su
+  # cron de respaldo (GitHub apenas entrega los de este repositorio): cada ejecución de este
+  # workflow en main (push, manual, programada o lanzada por el propio latido) mira si hay algún
+  # latido en cola o en curso y, si no hay ninguno y el workflow del latido está activo, lanza
+  # uno. Si el latido está desactivado a propósito (así se para), no hace nada. Nunca hace
+  # fallar la ejecución: si la API no responde, solo avisa. Sin checkout; solo lanza workflows y
+  # lee sus ejecuciones (actions: write).
+  latido:
+    name: Reactivar el latido si está parado
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Lanzar un latido si no hay ninguno vivo
+        id: revive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEARTBEAT_WORKFLOW: futstat-heartbeat.yml
+          CHAIN_REF: main
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          state="$(curl -fsSL --max-time 20 --retry 2 --retry-delay 3 "${auth[@]}" "$api/actions/workflows/$HEARTBEAT_WORKFLOW" \
+            | node -e '
+              let s = "";
+              process.stdin.on("data", (d) => (s += d)).on("end", () => {
+                let st = "";
+                try { const j = JSON.parse(s); if (j && typeof j.state === "string" && /^[a-z_]{1,40}$/.test(j.state)) st = j.state; } catch {}
+                console.log(st);
+              });
+            ')" || state=""
+          if [ -z "$state" ]; then
+            echo "::warning title=Latido sin comprobar::No se pudo consultar el workflow del latido (${HEARTBEAT_WORKFLOW}); no se lanza nada."
+            exit 0
+          fi
+          if [ "$state" != "active" ]; then
+            echo "El workflow del latido no está activo (${state}): no se lanza nada."
+            exit 0
+          fi
+          alive=""
+          if curl -fsSL --max-time 20 --retry 2 --retry-delay 3 "${auth[@]}" \
+              -o "$RUNNER_TEMP/latidos.json" "$api/actions/workflows/$HEARTBEAT_WORKFLOW/runs?per_page=20"; then
+            alive="$(node -e '
+              const fs = require("fs");
+              const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              if (!j || !Array.isArray(j.workflow_runs)) process.exit(3);
+              console.log(j.workflow_runs.filter((r) => r && typeof r.status === "string" && r.status !== "completed").length);
+            ' "$RUNNER_TEMP/latidos.json")" || alive=""
+          fi
+          case "$alive" in
+            ''|*[!0-9]*)
+              echo "::warning title=Latido sin comprobar::No se pudo leer la lista de latidos; no se lanza nada."
+              exit 0 ;;
+          esac
+          if [ "$alive" -gt 0 ]; then
+            echo "Hay ${alive} latido(s) en cola o en curso: la cadena está viva."
+            exit 0
+          fi
+          body="$(printf '{"ref":"%s"}' "$CHAIN_REF")"
+          if curl -fsS --max-time 20 --retry 2 --retry-delay 5 -X POST "${auth[@]}" -H 'Content-Type: application/json' \
+              -d "$body" -o /dev/null "$api/actions/workflows/$HEARTBEAT_WORKFLOW/dispatches"; then
+            echo "::notice title=Latido reactivado::No había ningún latido vivo: se ha lanzado uno."
+            echo "**Latido reactivado:** no había ninguno vivo y se ha lanzado uno." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=Latido parado::No hay ningún latido vivo y no se pudo lanzar uno; se reintentará en la próxima ejecución (o lánzalo a mano en Actions)."
+          fi

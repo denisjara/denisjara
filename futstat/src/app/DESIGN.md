@@ -241,13 +241,43 @@ cabeceras de micro-métricas.
 - **Dos series que nunca se mezclan**: «En vivo» (`SeriesTag kind="en-vivo"`, candado, borde `accent-text`) y «Reconstruido»
   (`SeriesTag kind="reconstruido"`, bloque con borde discontinuo). Cualquier cifra del registro en vivo va con su n.
 - Cabecera de estado (`StatusHero`): UNA frase honesta (`learningHeadline`: últimas 4 semanas, acierto, modelo vs mercado en los
-  MISMOS partidos con cuota, Brier y tendencia; sin liquidados lo dice) + marcador Modelo/Mercado + `VerdictChip` por tendencia.
-  Nunca se afirma «mejora» sin el veredicto del fichero (que la app ya degrada a «sin datos» si su intervalo no lo respalda).
-- Ajustes automáticos: línea de tiempo de rondas (más reciente arriba), pruebas agrupadas por parámetro con `DecisionBadge`
-  (Adoptado ✓ `pos` · Rechazado ✗ neutro · Sin datos ◌ discontinuo) y la evidencia en español llano de `challengerEvidence`
-  (Δ en milésimas de error, semanas y partidos, intervalo del 95 %, confirmación en la última semana o el motivo del rechazo en el
-  orden de la regla). Parámetros activos vs de fábrica, próxima revisión y la regla pre-registrada (`<details>`).
-- Ritmo de actualización (`CadenceStrip`): una marca por publicación, huecos de más de 3 h sombreados en `warn`, mediana y hueco máximo.
+  MISMOS partidos con cuota, Brier y tendencia; sin liquidados lo dice; si entra la semana en curso, lo dice) + marcador
+  Modelo/Mercado + `VerdictChip` por tendencia. Nunca se afirma «mejora» sin el veredicto del fichero (que la app ya degrada a
+  «sin datos» si su intervalo no lo respalda). Cifras con un `Stat` local (como `MiniStat`, pero la etiqueta y la nota se
+  parten en líneas en lugar de cortarse con «…» en móviles de 360–390 px).
+- Recuentos del registro: «liquidadas · pendientes · anuladas» (`liveCountsText`; «anuladas» solo si `live.voided > 0`, y
+  nunca se suman a las pendientes) con una línea que explica qué es una anulada (`VOIDED_NOTE`: aplazado, cancelado, jugado en
+  otra fecha u hora, actualizada con el partido ya empezado, o sin resultado 7 días después; no cuenta en ninguna
+  métrica).
+- Semanas: la semana con `partial: true` es «en curso» (solo cuenta los partidos ya jugados). Solo puede serlo la más
+  reciente y solo si no había terminado en `generatedAt`: en cualquier otra, la app descarta `partial` al normalizar. Una
+  semana en curso o con menos de `MIN_WEEK_N` (30) partidos en esa serie es poco fiable (`isFaintWeek`, `weekNote`): en los
+  gráficos es un punto hueco (`LinePoint.faint`), fuera de la línea y sin fijar la escala, con una nota bajo el gráfico; en
+  la tabla semanal lleva «en curso» / «pocos partidos», y su nota dice «las dos» solo si explica los dos tipos.
+- Registro sin liquidados: «Guardadas» dice «aún sin registros» solo con 0 registros (`storedHint`); el bloque en vivo
+  dice cuántas esperan su resultado o, con 0 pendientes, «Ninguna predicción guardada espera su resultado» con las anuladas
+  (`liveWaitingText`), nunca «Hay 0 predicciones…».
+- Ajustes automáticos: línea de tiempo de rondas (más reciente arriba; la página recibe las últimas 12), resumen de cada ronda
+  con `roundSummary` (MISMA redacción que `roundSummaryText` del pipeline y la portada), pruebas agrupadas por parámetro con
+  `DecisionBadge` (Adoptado ✓ `pos` · Rechazado ✗ neutro · Sin datos ◌ discontinuo) y la evidencia en español llano de
+  `challengerEvidence` (Δ en milésimas de error, semanas y partidos, intervalo del 95 %, confirmación en la última semana o el
+  motivo del rechazo en el orden de la regla). Una «adoptado» sin la evidencia que exige la regla (intervalo, confirmación o
+  efectos laterales) la app la degrada a «rechazado», para que la evidencia diga qué falla. Ids, etiquetas y objetivos
+  largos sin espacios se parten (`min-w-0 [overflow-wrap:anywhere]`) en vez de ensanchar la página en el móvil. Próxima revisión (`NextReview`: qué se probará; «como mucho se adopta un
+  cambio»). Parámetros activos vs de fábrica (`ParamsList`, «se revisa en el turno N de la rotación (de 0 a 3)»). En rondas e
+  historial, un parámetro que ya no está en el registro llega con su id como etiqueta.
+- La regla (`RuleList`, `<details>`): «La regla: pre-registrada el 3-dic-2026, con sus enmiendas fechadas»; lista
+  `tuning.rule` (que ya incluye las enmiendas) y debajo `RULE_AMENDMENTS` (Enmienda 1 y 2, cada una con su fecha y su motivo).
+  Si cambia la cabecera de `pipeline/learning/autotune.ts`, actualiza esta lista.
+- Ritmo de actualización (`CadenceStrip`): una marca por publicación, huecos de más de 3 h sombreados en `warn`, mediana y hueco
+  máximo. Eje con `cadenceAxis`: de la primera publicación (como mucho 7 días atrás) hasta ahora, con un tramo mínimo de 24 h
+  completado hacia atrás, así que «Ahora» queda siempre en el borde derecho. Una línea discontinua por medianoche; las
+  etiquetas de día (`cadenceDayLabels`) solo las que caben (a 360 px, una de cada dos; siempre la más reciente, que no se
+  sale por la derecha).
+- Bloque reconstruido: «Backtest de las últimas semanas» (`BacktestBlock`), siempre con `SeriesTag kind="reconstruido"`.
+- Fechas: los días «YYYY-MM-DD» (lunes de semana, día de partido) se muestran con `dayText` y se sitúan en el eje con
+  `dayKeyTime` (medianoche LOCAL, mismo día en cualquier zona horaria); los instantes ISO completos, con `shortDate`. Los
+  textos que llegan del pipeline (valores, descripciones, regla) pasan por `localizeDecimals`.
 - Saltos de página con botones (`scrollIntoView`), no con `#ancla` (HashRouter).
 
 ### Factores del partido (`pages/match/FactorsPanel.tsx`, utilidades puras en `lib/factors.ts`)
@@ -280,8 +310,9 @@ cabeceras de micro-métricas.
 - **`StatCompareBar`** `{ label, home, away, format?: 'int'|'dec1'|'dec2'|'pct', better?: 'high'|'low', leagueAvg? }` —
   barra enfrentada; apila varias en `space-y-3`.
 - **`Sparkline`** `{ values, width?, height?, color?, area?, domain?, ariaLabel? }` — tendencia mínima.
-- **`LineChart`** `{ series: {id,label,points:{x,y}[],color?}[], height?, yFormat?, xFormat?, yDomain?, refLines?, area?, ariaLabel }`
-  — rejilla hairline, cruz + tooltip con todas las series, ←/→ con teclado, leyenda si ≥2 series. Para
+- **`LineChart`** `{ series: {id,label,points:{x,y,faint?}[],color?}[], height?, yFormat?, xFormat?, yDomain?, refLines?, area?, ariaLabel }`
+  — rejilla hairline, cruz + tooltip con todas las series, ←/→ con teclado, leyenda si ≥2 series. Un punto `faint` (muestra
+  pequeña o periodo sin terminar) se dibuja hueco, fuera de la línea y sin contar para la escala Y automática. Para
   Elo usa `yFormat={(v)=>num(v,0)}`; para probabilidades `yDomain={[0,1]}` y `yFormat={(v)=>pct(v)}`.
   **Un solo eje Y siempre** (nada de doble eje).
 - **`Heatmap`** `{ rows, cols, values[][], caption, format?, rowTitle?, colTitle?, max?, minLabel?, highlightMax?, cellSize?, describe?, rowLabelWidth? }`

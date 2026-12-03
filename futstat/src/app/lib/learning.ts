@@ -3,12 +3,66 @@
  * estado, textos de la evidencia de cada prueba campeón/aspirante y ritmo de actualizaciones.
  * Sin React: se prueban en tests/app/learning-ui.test.ts.
  */
-import type { LearningChallenger, LearningFile, LearningParam, LearningRound, LearningTrend, LearningWeek } from '../../types/data';
-import { int, num, pct, plural, shortDate } from './format';
+import type { LearningChallenger, LearningFile, LearningLive, LearningParam, LearningRound, LearningTrend, LearningWeek } from '../../types/data';
+import { DASH, fromDayKey, int, num, pct, plural, shortDate } from './format';
 import { localizeDecimals } from './picks';
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
+
+// ---------------------------------------------------------------------------
+// Días de calendario
+// ---------------------------------------------------------------------------
+
+const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Un día de calendario «YYYY-MM-DD» (lunes de una semana ISO, día de un partido) como «lun 30 nov», el MISMO día en
+ * cualquier zona horaria: se lee como medianoche local (fromDayKey), nunca como medianoche UTC (que al oeste de UTC
+ * se mostraría como el día anterior). Los instantes ISO completos siguen con shortDate.
+ */
+export function dayText(key: string | undefined): string {
+  return key && DAY_KEY_RE.test(key) ? shortDate(fromDayKey(key)) : DASH;
+}
+
+/** Instante (ms) de la medianoche local de un día «YYYY-MM-DD» (eje X de los gráficos semanales); NaN si no es válido. */
+export function dayKeyTime(key: string): number {
+  return DAY_KEY_RE.test(key) ? fromDayKey(key).getTime() : NaN;
+}
+
+/** «Última semana» / «Últimas 4 semanas». */
+export const lastWeeksText = (n: number) => (n === 1 ? 'Última semana' : `Últimas ${int(n)} semanas`);
+
+/** Menos partidos que esto en una semana: cifra poco fiable (el gráfico la atenúa y no fija su escala). */
+export const MIN_WEEK_N = 30;
+
+/** Semana poco fiable: aún en curso o con menos de MIN_WEEK_N partidos. */
+export const isFaintWeek = (w: Pick<LearningWeek, 'n' | 'partial'>) => w.partial === true || w.n < MIN_WEEK_N;
+
+/** Nota corta de una semana poco fiable: «en curso» / «pocos partidos» (o undefined). */
+export function weekNote(w: Pick<LearningWeek, 'n' | 'partial'>): string | undefined {
+  if (w.partial) return 'en curso';
+  if (w.n < MIN_WEEK_N) return 'pocos partidos';
+  return undefined;
+}
+
+/** Cabecera del backtest: «Últimas 26 semanas (desde el lun 8 jun)», nunca «la temporada». */
+export function weeksSpanText(weeks: readonly LearningWeek[]): string {
+  if (!weeks.length) return '';
+  const first = [...weeks].sort((a, b) => a.from.localeCompare(b.from))[0];
+  return `${lastWeeksText(weeks.length)} (desde el ${dayText(first.from)})`;
+}
+
+/** Texto de los recuentos del registro: «12 liquidadas · 30 pendientes · 2 anuladas» (las anuladas solo si las hay). */
+export function liveCountsText(live: Pick<LearningLive, 'settled' | 'pending' | 'voided'>): string {
+  const parts = [plural(live.settled, 'liquidada', 'liquidadas'), plural(live.pending, 'pendiente', 'pendientes')];
+  if (live.voided > 0) parts.push(plural(live.voided, 'anulada', 'anuladas'));
+  return parts.join(' · ');
+}
+
+/** Qué es una predicción anulada, en una línea. */
+export const VOIDED_NOTE =
+  'Anuladas: partido aplazado, cancelado o jugado en otra fecha u hora, predicción actualizada con el partido ya empezado, o sin resultado 7 días después. No cuentan en ninguna métrica.';
 
 // ---------------------------------------------------------------------------
 // Agregados de semanas
@@ -89,7 +143,9 @@ export const mainTrend = (f: LearningFile) => f.live.trend.find((t) => t.metric 
 
 /** Frase corta del veredicto de una tendencia («mejora frente a las 4 semanas anteriores (RPS 0,198 vs 0,205)»). */
 export function trendPhrase(t: LearningTrend | undefined): string {
-  if (!t || t.verdict === 'sin datos') return 'aún no hay partidos suficientes para compararlas con las 4 anteriores';
+  // la tendencia compara ventanas móviles de 28 días (pipeline/learning/track.ts), no las semanas del titular: se nombra
+  // su ventana real para no depender de cuántas semanas acaba de enumerar la frase
+  if (!t || t.verdict === 'sin datos') return 'aún no hay partidos suficientes para comparar los últimos 28 días con los 28 anteriores';
   const vals = `RPS ${num(t.recent.value, 3)} frente a ${num(t.previous.value, 3)}`;
   if (t.metric === 'rpsVsMarket') {
     const vs = `${num(t.recent.value, 3)} frente a ${num(t.previous.value, 3)}`;
@@ -102,6 +158,24 @@ export function trendPhrase(t: LearningTrend | undefined): string {
   if (t.verdict === 'mejora') return `mejora frente a las 4 semanas anteriores (${vals}; menos es mejor; ${luck})`;
   if (t.verdict === 'empeora') return `empeora frente a las 4 semanas anteriores (${vals}; menos es mejor; ${luck})`;
   return `igual que las 4 semanas anteriores: sin cambio claro (${vals}; el intervalo incluye 0)`;
+}
+
+/** Pista de «Guardadas»: «aún sin registros» solo sin registros; la fecha, solo si el inicio publicado es válido. */
+export const storedHint = (live: Pick<LearningLive, 'records' | 'since'>): string =>
+  !(live.records > 0) ? 'aún sin registros' : live.since ? `antes del partido, desde el ${shortDate(live.since)}` : 'antes del partido';
+
+/**
+ * Registro sin partidos liquidados: cuántas esperan su resultado. Con 0 pendientes (p. ej. solo anuladas) no dice
+ * «Hay 0 predicciones…»: dice que ninguna espera, cuenta las anuladas y las explica (como learningHeadline).
+ */
+export function liveWaitingText(live: Pick<LearningLive, 'pending' | 'voided' | 'since'>): string {
+  const since = live.since ? ` (el registro empezó el ${shortDate(live.since)})` : '';
+  const note = live.voided > 0 ? ` ${VOIDED_NOTE}` : '';
+  if (live.pending > 0) {
+    return `Hay ${plural(live.pending, 'predicción guardada', 'predicciones guardadas')} antes del partido esperando su resultado${since}. Se congelan al empezar cada partido y se puntúan cuando llega el resultado: las primeras cifras aparecerán aquí en cuanto terminen.${note}`;
+  }
+  const voided = live.voided > 0 ? `: ${plural(live.voided, 'anulada', 'anuladas')}, que no ${live.voided === 1 ? 'cuenta' : 'cuentan'}` : '';
+  return `Ninguna predicción guardada espera su resultado${voided}${since}. Las próximas actualizaciones guardarán las de los partidos siguientes, y las primeras cifras aparecerán aquí cuando terminen.${note}`;
 }
 
 export interface LearningHeadline {
@@ -118,19 +192,29 @@ export function learningHeadline(f: LearningFile): LearningHeadline {
   const live = f.live;
   const recent = poolWeeks(latestWeeks(live.weeks, 4));
   if (!live.settled || !recent) {
+    // live.since es un instante ISO (no un día de calendario): shortDate
     const since = live.since ? ` el ${shortDate(live.since)}` : '';
-    const rec = live.records
-      ? `${plural(live.records, 'predicción guardada', 'predicciones guardadas')} antes del partido ${live.records === 1 ? 'espera' : 'esperan'} su resultado`
-      : 'aún no hay predicciones guardadas';
+    // las anuladas nunca cuentan como pendientes (ni como liquidadas)
+    const voided = live.voided > 0 ? ` (${plural(live.voided, 'anulada', 'anuladas')}, que no ${live.voided === 1 ? 'cuenta' : 'cuentan'})` : '';
+    const rec = live.pending
+      ? `${plural(live.pending, 'predicción guardada', 'predicciones guardadas')} antes del partido ${live.pending === 1 ? 'espera' : 'esperan'} su resultado${voided}`
+      : live.records
+        ? `ninguna predicción espera su resultado${voided}`
+        : 'aún no hay predicciones guardadas';
     return {
       hasLive: false,
       sentence: `El registro en vivo empezó${since}: ${rec}. Todavía no hay partidos liquidados, así que no se puede decir si el modelo mejora; mientras tanto, el backtest reconstruido se muestra aparte.`,
     };
   }
-  const parts: string[] = [
-    `Últimas ${recent.weeks === 1 ? 'semana' : `${recent.weeks} semanas`} (desde el ${shortDate(recent.from ?? '')}, ${plural(recent.n, 'partido')}): acierto 1X2 ${pct(recent.accuracy, 1)}`,
-  ];
-  if (recent.market) parts[0] += ` (en los ${int(recent.market.n)} con cuota: modelo ${pct(recent.market.modelAccuracy, 1)}, mercado ${pct(recent.market.accuracy, 1)})`;
+  // la semana en curso entra con sus partidos ya jugados, y se dice
+  const partial = latestWeeks(live.weeks, 4).some((w) => w.partial && w.n > 0);
+  const span = [`desde el ${dayText(recent.from)}`, plural(recent.n, 'partido')];
+  if (partial) span.push(recent.weeks === 1 ? 'en curso' : 'la actual en curso');
+  const parts: string[] = [`${lastWeeksText(recent.weeks)} (${span.join(', ')}): acierto 1X2 ${pct(recent.accuracy, 1)}`];
+  if (recent.market) {
+    const onMarket = recent.market.n === 1 ? 'en el único con cuota' : `en los ${int(recent.market.n)} con cuota`;
+    parts[0] += ` (${onMarket}: modelo ${pct(recent.market.modelAccuracy, 1)}, mercado ${pct(recent.market.accuracy, 1)})`;
+  }
   if (recent.brier !== undefined) parts.push(`Brier ${num(recent.brier, 3)}`);
   const main = mainTrend(f);
   parts.push(trendPhrase(main));
@@ -176,7 +260,9 @@ function metricPlain(raw: string): string {
     .replace(/^>=\s*(\d+)\s+tiros?\s+a puerta$/i, 'jugador con $1+ tiro a puerta')
     .replace(/^>=\s*(\d+)\s+tiros$/i, 'jugador con $1+ tiros')
     .replace(/^Tarjeta$/i, 'jugador amonestado')
-    .replace(/\s+equipo$/i, ' por equipo');
+    .replace(/\s+equipo$/i, ' por equipo')
+    // «Más/menos 2,5» → «goles más/menos 2,5» (como METRIC_KEY_LABEL.ouBrier)
+    .replace(/^Más\/menos\s+(\d)/i, 'goles más/menos $1');
   if (/^[A-ZÁÉÍÓÚ][a-záéíóúñ]/.test(t)) t = t[0].toLowerCase() + t.slice(1);
   return localizeDecimals(t.replace(/>=\s*/g, '≥ '));
 }
@@ -238,75 +324,153 @@ const milliAbs = (delta: number) => milli(Math.abs(delta)).replace(/^[+−]/, ''
 /** Intervalo en milésimas: «entre −0,62 y −0,19». */
 const ciMilli = (lo: number, hi: number) => `entre ${milli(lo)} y ${milli(hi)}`;
 
-export type EvidenceKind = 'adoptado' | 'empeora' | 'ruido' | 'no-confirma' | 'efecto-lateral' | 'sin-datos';
+export type EvidenceKind = 'adoptado' | 'empeora' | 'ruido' | 'comparaciones' | 'no-confirma' | 'efecto-lateral' | 'superado' | 'sin-datos';
 
-/** Evidencia de una prueba en español llano (qué pasó y por qué se decidió así). */
-export function challengerEvidence(ch: LearningChallenger, round?: Pick<LearningRound, 'windows'>): { kind: EvidenceKind; text: string } {
+/**
+ * Cuánto cambió el error, con la magnitud ANTES del objetivo («Bajó 0,41 milésimas el error de …»): así nunca quedan dos
+ * números seguidos cuando el objetivo acaba en cifra («… goles más/menos 2,5 0,41 milésimas»).
+ */
+function moved(delta: number): string {
+  if (delta < 0) return `Bajó ${milliAbs(delta)} milésimas`;
+  if (delta > 0) return `Subió ${milliAbs(delta)} milésimas`;
+  return 'No cambió';
+}
+
+/** Motivos del pipeline (pipeline/learning/autotune.ts → decide, pickBest) que la evidencia publicada no distingue. */
+const MULTIPLE_RE = /corrección por probar varios|comparaciones múltiples|bonferroni/i;
+const ADJ_LIMIT_RE = /límite alto es (-?\d+(?:[.,]\d+)?)/i;
+const BEATEN_RE = /también pasa la regla|otro vecino|un cambio por ronda/i;
+
+/** Motivo técnico del pipeline como inciso legible (decimales con coma, sin punto final). */
+const reasonClause = (reason: string) => localizeDecimals(reason.trim()).replace(/[.\s]+$/, '');
+
+/**
+ * Evidencia de una prueba en español llano (qué pasó y por qué se decidió así), en el orden de la regla: sin datos,
+ * intervalo del 95 % (peor solo si el intervalo queda entero por encima de 0; si incluye el 0, «sin diferencia clara»),
+ * corrección por probar varios aspirantes a la vez (enmienda 1), ventana fresca, efectos laterales y, si pasó todo, la
+ * regla de un solo cambio por ronda (enmienda 2; antes, uno por parámetro). Con `round.tested` se nombra el aspirante
+ * que se adoptó en su lugar.
+ */
+export function challengerEvidence(
+  ch: LearningChallenger,
+  round?: Pick<LearningRound, 'windows'> & { tested?: readonly LearningChallenger[] },
+): { kind: EvidenceKind; text: string } {
   const sel = ch.select;
   const fr = ch.fresh;
   const target = targetPlain(ch.target);
   const wk = round ? windowWeeks(round.windows.select.from, round.windows.select.to) : undefined;
-  const inSel = wk ? `en ${plural(wk, 'semana')} con ${int(sel.n)} partidos` : `en la selección, con ${int(sel.n)} partidos`;
-  const lastWeek = `la última semana (${int(fr.n)} partidos)`;
+  const inSel = wk ? `en ${plural(wk, 'semana')} con ${plural(sel.n, 'partido')}` : `en la selección, con ${plural(sel.n, 'partido')}`;
 
   if (ch.decision === 'sin datos' || sel.delta === undefined) {
     return {
       kind: 'sin-datos',
-      text: `No había partidos suficientes con datos de ${target}: ${int(sel.n)} en la selección y ${int(fr.n)} en la última semana. No se cambia nada hasta que los haya.`,
+      text: `No había partidos suficientes con datos de ${target} para decidir: ${int(sel.n)} en la selección y ${int(fr.n)} en la última semana. No se cambia nada hasta que los haya.`,
     };
   }
-  const ci = sel.ciLow !== undefined && sel.ciHigh !== undefined ? ` (intervalo del 95 % ${ciMilli(sel.ciLow, sel.ciHigh)})` : '';
+  const hasCi = sel.ciLow !== undefined && sel.ciHigh !== undefined;
+  const ci = hasCi ? ` (intervalo del 95 % ${ciMilli(sel.ciLow!, sel.ciHigh!)})` : '';
+  const what = `${moved(sel.delta)} el error de ${target} ${inSel}${ci}`;
+
   if (ch.decision === 'adoptado') {
-    const conf = fr.delta !== undefined ? ` y se confirmó en la última semana (${int(fr.n)} partidos: ${milli(fr.delta)})` : '';
-    return { kind: 'adoptado', text: `Bajó el error de ${target} ${milliAbs(sel.delta)} milésimas ${inSel}${ci}${conf}. Sin efectos negativos significativos: se adopta.` };
+    let conf = '';
+    if (fr.delta !== undefined) {
+      const games = plural(fr.n, 'partido');
+      conf =
+        fr.delta < 0
+          ? ` y en la última semana también bajó (${milliAbs(fr.delta)} milésimas con ${games})`
+          : fr.delta === 0
+            ? ` y en la última semana no subió (${games})`
+            : ` y en la última semana subió ${milliAbs(fr.delta)} milésimas (${games})`;
+    }
+    return { kind: 'adoptado', text: `${what}${conf}. Sin efectos negativos significativos: se adopta.` };
   }
+
   // rechazado: el primer motivo que aplica según la regla
-  if (sel.ciHigh === undefined || sel.ciHigh >= 0) {
-    if (sel.delta > 0) return { kind: 'empeora', text: `Subió el error de ${target} ${milliAbs(sel.delta)} milésimas ${inSel}${ci}. Peor que el actual: se descarta.` };
+  if (!hasCi) return { kind: 'ruido', text: `${what}, sin intervalo de confianza publicado: no consta una mejora significativa. No se cambia.` };
+  if (sel.ciHigh! >= 0) {
+    // «peor» solo con el intervalo entero por encima de 0; si incluye el 0, no hay diferencia clara en ningún sentido
+    if (sel.ciLow! > 0) return { kind: 'empeora', text: `${what}: peor que el actual, se descarta.` };
+    return { kind: 'ruido', text: `${what}: sin diferencia clara (el intervalo incluye el 0, así que puede ser azar). No se cambia.` };
+  }
+  // el intervalo del 95 % queda por debajo de 0; enmienda 1: también con la corrección por comparaciones múltiples
+  if (MULTIPLE_RE.test(ch.reason)) {
+    const m = ADJ_LIMIT_RE.exec(ch.reason);
+    const adj = m ? Number(m[1].replace(',', '.')) : NaN;
+    const limit = Number.isFinite(adj) ? ` el límite alto pasa a ${milli(adj)} milésimas y` : '';
     return {
-      kind: 'ruido',
-      text: `El error de ${target} cambió ${milli(sel.delta)} milésimas ${inSel}${ci}, pero el intervalo incluye el 0: puede ser azar. No se cambia.`,
+      kind: 'comparaciones',
+      text: `${what}, pero al corregir por probar varios aspirantes a la vez${limit} no queda por debajo de 0: la mejora puede ser azar. No se cambia.`,
     };
   }
   if (fr.delta !== undefined && fr.delta > 0) {
     return {
       kind: 'no-confirma',
-      text: `Bajó el error de ${target} ${milliAbs(sel.delta)} milésimas ${inSel}${ci}, pero no se confirmó en ${lastWeek}: allí subió ${milliAbs(fr.delta)}. No se cambia.`,
+      text: `${what}, pero no se confirmó en la última semana: allí subió ${milliAbs(fr.delta)} milésimas con ${plural(fr.n, 'partido')}. No se cambia.`,
     };
   }
   if (ch.worse.length) {
-    return {
-      kind: 'efecto-lateral',
-      text: `Bajó el error de ${target} ${milliAbs(sel.delta)} milésimas ${inSel}${ci}, pero empeoró de forma significativa el error de ${worsePlain(ch.worse)}. No se cambia.`,
-    };
+    return { kind: 'efecto-lateral', text: `${what}, pero empeoró de forma significativa el error de ${worsePlain(ch.worse)}. No se cambia.` };
   }
-  return { kind: 'ruido', text: `${localizeDecimals(ch.reason || 'No cumple la regla.')} No se cambia.` };
+  // pasó todas las comprobaciones: otro aspirante mejoró más y solo se adopta uno (enmienda 2; antes, uno por parámetro).
+  // Sin confirmación publicada (fresh.delta) no pudo pasarlas: eso no se presenta como «también cumplía la regla»
+  const best = round?.tested?.find((t) => t !== ch && t.decision === 'adoptado');
+  if (fr.delta !== undefined && (best || BEATEN_RE.test(ch.reason))) {
+    const sameParam = best?.paramId === ch.paramId;
+    // los textos de los valores llegan del pipeline («0.0019»): solo ellos pasan por localizeDecimals (nunca la frase
+    // entera, que lleva miles con punto: «1.513 partidos»)
+    const v = (x: string) => localizeDecimals(x);
+    const other = !best
+      ? 'otro aspirante de la ronda'
+      : sameParam
+        ? `el otro valor vecino (${v(best.toText)})`
+        : `«${best.label || best.paramId}» (${v(best.fromText)} → ${v(best.toText)})`;
+    const cmp = best?.select.delta !== undefined ? ` (${milli(best.select.delta)} frente a ${milli(sel.delta)} milésimas)` : '';
+    const rule = sameParam ? 'solo se adopta uno de los dos valores vecinos' : 'como mucho se adopta un cambio por ronda';
+    return { kind: 'superado', text: `${what}: también cumplía la regla, pero ${other} mejoró más${cmp} y ${rule}. Este no se adopta.` };
+  }
+  const why = reasonClause(ch.reason);
+  return { kind: 'ruido', text: `${what}, pero no cumplió la regla${why ? ` (${why})` : ''}. No se cambia.` };
 }
 
-/** Pruebas de una ronda agrupadas por parámetro (en el orden en que aparecen). */
+/** Pruebas de una ronda agrupadas por parámetro (en el orden en que aparecen; sin etiqueta, la del id). */
 export function groupByParam(tested: readonly LearningChallenger[]): { paramId: string; label: string; items: LearningChallenger[] }[] {
   const out: { paramId: string; label: string; items: LearningChallenger[] }[] = [];
   for (const t of tested) {
     const g = out.find((x) => x.paramId === t.paramId);
     if (g) g.items.push(t);
-    else out.push({ paramId: t.paramId, label: t.label, items: [t] });
+    else out.push({ paramId: t.paramId, label: t.label || t.paramId, items: [t] });
   }
   return out;
 }
 
-/** Resumen de una ronda: «6 pruebas · 1 cambio adoptado» / «ninguna mejora significativa». */
-export function roundSummary(r: LearningRound): string {
-  const adopted = r.tested.filter((t) => t.decision === 'adoptado').length;
-  const noData = r.tested.filter((t) => t.decision === 'sin datos').length;
-  const head = plural(r.tested.length, 'prueba');
-  if (adopted) return `${head} · ${plural(adopted, 'cambio adoptado', 'cambios adoptados')}`;
-  if (noData === r.tested.length) return `${head} · sin datos suficientes: no se cambia nada`;
-  return `${head} · ninguna mejora significativa: no se cambia nada`;
+/** «1 prueba» / «6 pruebas» (como el pipeline: sin separador de miles). */
+const pruebas = (n: number) => `${n} ${n === 1 ? 'prueba' : 'pruebas'}`;
+
+/**
+ * Resumen de una ronda, con la MISMA redacción que la portada (pipeline/learning/publish.ts → roundSummaryText):
+ *  - con adopción: «Adoptado: <etiqueta> <de> → <a>.» (varias, separadas por «; »);
+ *  - si k ≥ 1 aspirantes rechazados tenían el intervalo de la selección entero por debajo de 0: «k de n pruebas
+ *    mejoraron su objetivo pero no superaron las demás comprobaciones; no se cambia nada.» (k = 1: «mejoró … superó»);
+ *  - si todas son «sin datos»: «Sin datos suficientes en las n pruebas; no se cambia nada.» (n = 1: «en la única prueba»);
+ *  - si no: «n pruebas, ninguna mejora significativa; no se cambia nada.».
+ * Los textos de los valores llegan como los publica el pipeline: al mostrarlo, localizeDecimals.
+ */
+export function roundSummary(r: Pick<LearningRound, 'tested'>): string {
+  const tested = r.tested;
+  const n = tested.length;
+  const adopted = tested.filter((t) => t.decision === 'adoptado');
+  if (adopted.length) return `Adoptado: ${adopted.map((t) => `${t.label || t.paramId} ${t.fromText} → ${t.toText}`).join('; ')}.`;
+  const k = tested.filter((t) => t.decision === 'rechazado' && t.select.ciHigh !== undefined && t.select.ciHigh < 0).length;
+  if (k >= 1) return `${k} de ${pruebas(n)} ${k === 1 ? 'mejoró su objetivo pero no superó' : 'mejoraron su objetivo pero no superaron'} las demás comprobaciones; no se cambia nada.`;
+  if (n >= 1 && tested.every((t) => t.decision === 'sin datos')) {
+    return n === 1 ? 'Sin datos suficientes en la única prueba; no se cambia nada.' : `Sin datos suficientes en las ${n} pruebas; no se cambia nada.`;
+  }
+  return `${pruebas(n)}, ninguna mejora significativa; no se cambia nada.`;
 }
 
 /** Etiqueta legible de un id de parámetro. */
 export function paramLabel(params: readonly LearningParam[], id: string): string {
-  return params.find((p) => p.id === id)?.label ?? id;
+  return params.find((p) => p.id === id)?.label || id;
 }
 
 // ---------------------------------------------------------------------------
@@ -332,4 +496,55 @@ export function cadence(recentBuilds: readonly string[], now: number): Cadence {
 export function everyText(hours: number): string {
   if (hours < 1) return `cada ${Math.max(1, Math.round(hours * 60))} min`;
   return `cada ${num(hours, 1)} h`;
+}
+
+/** Tramo mínimo del eje del ritmo de publicación. */
+export const CADENCE_MIN_SPAN_MS = 24 * HOUR_MS;
+
+/**
+ * Eje del ritmo de publicación: de la primera publicación (como mucho 7 días atrás) hasta ahora, con un tramo mínimo de
+ * 24 h que se completa HACIA ATRÁS. Así «Ahora» queda siempre en el borde derecho, también con una sola publicación.
+ */
+export function cadenceAxis(builds: readonly number[], now: number): { start: number; end: number } {
+  const end = Math.max(now, builds[builds.length - 1] ?? now);
+  let start = Math.max(builds[0] ?? end - DAY_MS, end - 7 * DAY_MS);
+  if (end - start < CADENCE_MIN_SPAN_MS) start = end - CADENCE_MIN_SPAN_MS;
+  return { start, end };
+}
+
+/** Ancho de un carácter de las etiquetas de día del ritmo (IBM Plex Mono a 10 px: 0,6 em). */
+export const CADENCE_LABEL_CHAR_PX = 6;
+/** Separación mínima (px) entre dos etiquetas de día. */
+export const CADENCE_LABEL_GAP_PX = 6;
+
+/**
+ * Etiquetas de día del ritmo de publicación que caben sin pisarse. Cada etiqueta va 3 px a la derecha de su medianoche;
+ * si los días quedan más juntos que lo que ocupa una etiqueta, se etiqueta uno de cada k (siempre el más reciente) y se
+ * descarta cualquiera que aún se pisara con la siguiente. La más reciente se recorta hacia la izquierda para no salirse
+ * por el borde derecho (`right`). Las líneas de medianoche se siguen dibujando todas: esto solo decide los textos.
+ */
+export function cadenceDayLabels(
+  days: readonly number[],
+  xOf: (t: number) => number,
+  right: number,
+  text: (t: number) => string,
+  charPx = CADENCE_LABEL_CHAR_PX,
+): { t: number; x: number; text: string }[] {
+  if (!days.length) return [];
+  const items = days.map((t) => ({ t, text: text(t), w: text(t).length * charPx }));
+  const maxW = Math.max(...items.map((i) => i.w));
+  const perDay = days.length > 1 ? (xOf(days[days.length - 1]) - xOf(days[0])) / (days.length - 1) : Infinity;
+  const need = maxW + CADENCE_LABEL_GAP_PX;
+  const step = perDay >= need ? 1 : Math.ceil(need / Math.max(perDay, 1));
+  const out: { t: number; x: number; text: string }[] = [];
+  let limit = Infinity; // borde izquierdo de la etiqueta ya colocada a la derecha
+  for (let i = items.length - 1; i >= 0; i -= step) {
+    const it = items[i];
+    let x = xOf(it.t) + 3;
+    if (!out.length) x = Math.min(x, right - it.w);
+    if (out.length && x + it.w + CADENCE_LABEL_GAP_PX > limit) continue;
+    out.push({ t: it.t, x, text: it.text });
+    limit = x;
+  }
+  return out.reverse();
 }

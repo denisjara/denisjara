@@ -22,6 +22,7 @@ import { MODEL, STORE_DIR } from '../config';
 import { HALF_LIFE_DAYS, LEAGUE_PRIOR_N, PRIOR_N } from '../analytics/projections';
 import type { MainKey } from '../experiments/bench';
 import { modelParam, setActiveOverrides } from './overrides';
+import { LEARNING_PARAM_ID_RE } from '../../src/types/data';
 
 /** Partes de la predicción que cambia un parámetro (las demás se reutilizan del campeón al evaluar un aspirante). */
 export interface ParamAffects {
@@ -49,6 +50,11 @@ export interface TunableParam {
   target: readonly MainKey[];
   /** segmento del banco (SEGMENTS de bench.ts) donde actúa: objetivo y n se miden solo en él */
   segment?: string;
+  /**
+   * clave de la tabla de parámetros de model.json (MODEL aplanado, publish/methodology.ts → modelParameters) cuando el
+   * valor del código vive en MODEL; sin ella, la fila se publica con el id
+   */
+  modelKey?: string;
   affects: ParamAffects;
   /** gancho del banco más parecido (documentación) */
   benchHook: string;
@@ -70,6 +76,12 @@ export const ROTATION_SLOTS = 4;
  * Registro. Pre-registrado el 2026-12-03, antes de ejecutar ninguna ronda. Cambiarlo (añadir parámetros, ampliar una
  * rejilla, cambiar un objetivo) es una decisión de diseño que se anota en el historial del repositorio, nunca algo que
  * haga el autoajuste.
+ *
+ * Enmiendas del registro (con fecha; la regla de decisión y sus enmiendas están en la cabecera de autotune.ts):
+ *  - 2026-12-03 (enmienda 2 de autotune.ts, punto c): totals.s se mide solo en el segmento «sin-linea-goles» (partidos
+ *    sin línea de goles de la casa y fuera de las copas nacionales), el único donde actúa (analytics/totals.ts,
+ *    productionTotalFactor). Antes no tenía segmento y su n contaba todos los partidos. `modelKey` (2026-12-03) solo
+ *    dice dónde se publica cada valor en la tabla de parámetros: no cambia ninguna decisión.
  */
 export const TUNABLE_PARAMS: readonly TunableParam[] = [
   {
@@ -77,6 +89,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Elo: factor K',
     description: 'Cuánto se mueve el rating Elo tras cada partido (K de World Football Elo).',
     codeDefault: MODEL.eloK,
+    modelKey: 'eloK',
     grid: [10, 12, 15, 18, 20, 23, 26, 30, 35],
     target: ['rps'],
     affects: { ratings: true, dc: false, stats: false, players: true },
@@ -99,6 +112,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Árbitro: contracción en tarjetas',
     description: 'Partidos ficticios con que la severidad del árbitro en tarjetas se contrae hacia 1 (solo con árbitro conocido).',
     codeDefault: MODEL.referee.kCards,
+    modelKey: 'referee.kCards',
     grid: [8, 12, 17, 23, 30, 40, 55, 75, 100],
     target: ['cards', 'teamCards'],
     segment: 'arbitro-conocido',
@@ -111,6 +125,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Dixon-Coles: decaimiento temporal ξ',
     description: 'Peso de los partidos antiguos en el modelo de goles por liga: w = exp(−ξ·días).',
     codeDefault: MODEL.dcXi,
+    modelKey: 'dcXi',
     grid: [0.0008, 0.0011, 0.0015, 0.0019, 0.0024, 0.003, 0.0038],
     target: ['rps', 'ouBrier'],
     affects: { ratings: true, dc: true, stats: false, players: true },
@@ -134,6 +149,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Árbitro: contracción en faltas',
     description: 'Partidos ficticios con que la severidad del árbitro en faltas se contrae hacia 1 (solo con árbitro conocido).',
     codeDefault: MODEL.referee.kFouls,
+    modelKey: 'referee.kFouls',
     grid: [8, 12, 17, 23, 30, 40, 55, 75, 100],
     target: ['fouls'],
     segment: 'arbitro-conocido',
@@ -146,6 +162,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Elo: ventaja de campo',
     description: 'Puntos Elo que se suman al local (en los ratings y en la conversión a probabilidades).',
     codeDefault: MODEL.eloHomeAdv,
+    modelKey: 'eloHomeAdv',
     grid: [45, 50, 55, 60, 65, 70, 75, 80, 85],
     target: ['rps'],
     affects: { ratings: true, dc: false, stats: false, players: true },
@@ -157,8 +174,10 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Goles sin línea de la casa: contracción del total',
     description: 'Partidos sin línea de goles de la casa (no copas): el total esperado se contrae hacia la media de la competición, T′ = L + s·(T − L).',
     codeDefault: MODEL.totalShrink.s,
+    modelKey: 'totalShrink.s',
     grid: [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1],
     target: ['ouBrier', 'teamGoals'],
+    segment: 'sin-linea-goles',
     affects: { ratings: false, dc: false, stats: false, players: true },
     benchHook: 'totals.adjustTotal con shrinkFactor(…, s)',
     slot: 2,
@@ -168,6 +187,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Props: contracción del nivel propio del equipo',
     description: 'Partidos ficticios del «a favor» del propio equipo en los factores del rival de las props de tiros y tarjetas.',
     codeDefault: MODEL.propsOppShrink.forN,
+    modelKey: 'propsOppShrink.forN',
     grid: [1, 2, 4, 6, 9, 13, 20, 30, 40],
     target: ['pSot1', 'pShots2', 'pCard'],
     affects: PROPS,
@@ -202,6 +222,7 @@ export const TUNABLE_PARAMS: readonly TunableParam[] = [
     label: 'Props: contracción de lo que concede el rival',
     description: 'Partidos ficticios del «en contra» del rival en los factores del rival de las props de tiros y tarjetas.',
     codeDefault: MODEL.propsOppShrink.agN,
+    modelKey: 'propsOppShrink.agN',
     grid: [10, 15, 20, 30, 40, 55, 75, 100],
     target: ['pSot1', 'pShots2', 'pCard'],
     affects: PROPS,
@@ -264,13 +285,18 @@ export interface ParamsFile {
 
 /**
  * Valida unas sobrescrituras: ids conocidos y valores finitos de la rejilla. Lo inválido se ignora con un aviso; un
- * valor igual al del código se omite (no cambia nada). Claves ordenadas.
+ * valor igual al del código se omite (no cambia nada). Claves ordenadas. `invalid`: los avisos de valores inválidos de
+ * parámetros CONOCIDOS (o un `overrides` que no es un objeto); un id que ya no está en el registro solo da aviso.
  */
-export function validateOverrides(raw: unknown): { overrides: Record<string, number>; warnings: string[] } {
+export function validateOverrides(raw: unknown): { overrides: Record<string, number>; warnings: string[]; invalid: string[] } {
   const warnings: string[] = [];
+  const invalid: string[] = [];
   const out: Record<string, number> = {};
-  if (raw === undefined || raw === null) return { overrides: out, warnings };
-  if (typeof raw !== 'object' || Array.isArray(raw)) return { overrides: out, warnings: ['overrides no es un objeto: se ignora'] };
+  if (raw === undefined || raw === null) return { overrides: out, warnings, invalid };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    const w = 'overrides no es un objeto: se ignora';
+    return { overrides: out, warnings: [w], invalid: [w] };
+  }
   for (const id of Object.keys(raw).sort()) {
     const v = (raw as Record<string, unknown>)[id];
     const p = PARAM_BY_ID.get(id);
@@ -279,47 +305,78 @@ export function validateOverrides(raw: unknown): { overrides: Record<string, num
       continue;
     }
     if (typeof v !== 'number' || !Number.isFinite(v)) {
-      warnings.push(`${id}: valor no numérico o no finito (${JSON.stringify(v)}): se ignora`);
+      const w = `${id}: valor no numérico o no finito (${JSON.stringify(v)}): se ignora`;
+      warnings.push(w);
+      invalid.push(w);
       continue;
     }
     const i = gridIndex(p, v);
     if (i < 0) {
-      warnings.push(`${id}: ${v} fuera de la rejilla [${p.grid.join(', ')}]: se ignora`);
+      const w = `${id}: ${v} fuera de la rejilla [${p.grid.join(', ')}]: se ignora`;
+      warnings.push(w);
+      invalid.push(w);
       continue;
     }
     const g = p.grid[i];
     if (g === p.codeDefault) continue;
     out[id] = g;
   }
-  return { overrides: out, warnings };
+  return { overrides: out, warnings, invalid };
 }
 
+/** Entrada del historial con lo que exige el validador a lo publicado (fecha legible, id válido, ronda, valores finitos). */
 function isChange(x: unknown): x is ParamChange {
   if (!x || typeof x !== 'object') return false;
   const c = x as Record<string, unknown>;
-  return typeof c.at === 'string' && typeof c.paramId === 'string' && typeof c.roundId === 'string' && typeof c.from === 'number' && typeof c.to === 'number';
+  return (
+    typeof c.at === 'string' &&
+    Number.isFinite(Date.parse(c.at)) &&
+    typeof c.paramId === 'string' &&
+    LEARNING_PARAM_ID_RE.test(c.paramId) &&
+    typeof c.roundId === 'string' &&
+    c.roundId.trim() !== '' &&
+    typeof c.from === 'number' &&
+    Number.isFinite(c.from) &&
+    typeof c.to === 'number' &&
+    Number.isFinite(c.to)
+  );
 }
 
-/** Lee params.json (null si no existe). Nunca lanza: un archivo ilegible equivale a no tener sobrescrituras. */
-export function readParamsFile(dir: string = LEARNING_DIR): { file: ParamsFile | null; overrides: Record<string, number>; warnings: string[] } {
+/**
+ * Lee params.json (null si no existe). Nunca lanza: para el build, un archivo ilegible equivale a no tener
+ * sobrescrituras (`warnings`, que el build muestra y sigue). `problems`: por qué el archivo NO es un estado fiel
+ * (JSON ilegible, otra versión, `overrides` ausente o que no es un objeto, un valor inválido de un parámetro conocido,
+ * `history` que no es una lista o con entradas mal formadas, `updatedAt` que no es texto). Con alguno, el autoajuste
+ * (scripts/autotune.ts) se niega a ejecutar una ronda y no escribe nada: nunca empieza de cero sin avisar. Un parámetro
+ * que ya no está en el registro solo da aviso (quitarlo del registro es una decisión de diseño).
+ */
+export function readParamsFile(dir: string = LEARNING_DIR): { file: ParamsFile | null; overrides: Record<string, number>; warnings: string[]; problems: string[] } {
   const f = path.join(dir, PARAMS_FILE_NAME);
-  if (!fs.existsSync(f)) return { file: null, overrides: {}, warnings: [] };
+  if (!fs.existsSync(f)) return { file: null, overrides: {}, warnings: [], problems: [] };
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(f, 'utf8'));
   } catch (e) {
-    return { file: null, overrides: {}, warnings: [`${PARAMS_FILE_NAME} ilegible (${e instanceof Error ? e.message : e}): se usan los valores del código`] };
+    const w = `${PARAMS_FILE_NAME} ilegible (${e instanceof Error ? e.message : e}): se usan los valores del código`;
+    return { file: null, overrides: {}, warnings: [w], problems: [w] };
   }
-  if (!raw || typeof raw !== 'object' || (raw as { version?: unknown }).version !== 1) {
-    return { file: null, overrides: {}, warnings: [`${PARAMS_FILE_NAME}: versión desconocida: se usan los valores del código`] };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw as { version?: unknown }).version !== 1) {
+    const w = `${PARAMS_FILE_NAME}: versión desconocida: se usan los valores del código`;
+    return { file: null, overrides: {}, warnings: [w], problems: [w] };
   }
   const r = raw as Partial<ParamsFile>;
-  const { overrides, warnings } = validateOverrides(r.overrides);
+  const { overrides, warnings, invalid } = validateOverrides(r.overrides);
+  const problems = invalid.map((w) => `${PARAMS_FILE_NAME}: ${w}`);
+  if (r.overrides === undefined || r.overrides === null) problems.push(`${PARAMS_FILE_NAME}: falta «overrides»`);
   const history = Array.isArray(r.history) ? r.history.filter(isChange) : [];
+  if (!Array.isArray(r.history)) problems.push(`${PARAMS_FILE_NAME}: «history» no es una lista`);
+  else if (history.length < r.history.length) problems.push(`${PARAMS_FILE_NAME}: ${r.history.length - history.length} de ${r.history.length} entradas del historial mal formadas`);
+  if (typeof r.updatedAt !== 'string') problems.push(`${PARAMS_FILE_NAME}: «updatedAt» no es texto`);
   return {
     file: { version: 1, updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : '', overrides, history },
     overrides,
     warnings,
+    problems,
   };
 }
 

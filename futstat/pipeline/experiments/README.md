@@ -35,6 +35,9 @@ Tiempo: ~15 s la primera vez (línea base, luego en caché) + ~9–20 s por vari
 3. **Holdout** = 2026-09-16 en adelante. **Nadie lo mira** salvo el agente de combinación, **una vez**, con `--final`.
    Sin `--final` la CLI se niega a mostrarlo; con `--final` cada ejecución añade una línea (fecha, variante, cifras) a
    `.cache/holdout-looks.log`.
+   **Desde el 3-dic-2026 este holdout ya no está intacto**: el autoajuste semanal elige parámetros con partidos de ese
+   periodo (ver «Autoajuste semanal de parámetros», al final). Las miradas del 22 y del 26-nov siguen siendo válidas
+   con su fecha; una idea nueva necesita un holdout nuevo pre-registrado.
 4. **Honestidad.** Si algo no mejora, se dice. No se maquillan cifras, no se elige la ventana que sale bien, no se
    prueban 40 variantes y se informa de la mejor sin decirlo (cuenta cuántas probaste).
 5. Una diferencia cuyo intervalo bootstrap (por días) cruza el 0 **no es una mejora**: es ruido.
@@ -344,38 +347,73 @@ partido» de cada ficha (`usedInModel: false`).
 - En memoria, una variante reutiliza de la base lo que sus ganchos no cambian: modelos actuales y Elo (sin `elo`/`dc`),
   Dixon-Coles walk-forward (sin `dc`), estadísticas (mismos ganchos `stats`; con `stats.adjust` solo si es el mismo
   objeto) y props (además, mismo gancho `players` y mismos λ).
-- Versión de la caché: 4 (ventana `prev`, faltas/tiros, líneas por equipo y props).
+- Versión de la caché: 5 (ventana `prev`, faltas/tiros, líneas por equipo y props; desde el 3-dic-2026 cada fila
+  guarda además si la predicción tenía línea de goles de la casa, `PredRow.mt`, para el segmento `sin-linea-goles`
+  «Sin línea de goles (no copas)», donde actúa la contracción del total de producción).
 - Los datos no se descargan durante los experimentos: todos los agentes usan el mismo `data-store`.
 
 ## Autoajuste semanal de parámetros (`pipeline/learning`, desde el 3-dic-2026)
 
 Además de las variantes a mano, `npm run learn:tune` (`scripts/autotune.ts`) revisa cada semana unos pocos parámetros
-del núcleo con una regla **pre-registrada** (cabecera de `pipeline/learning/autotune.ts`): campeón = producción con las
-sobrescrituras de `data-store/learning/params.json`; aspirantes = los dos vecinos en la rejilla de cada parámetro de la
-rotación de la semana (registro en `pipeline/learning/params.ts`: K y ventaja local del Elo, ξ del Dixon-Coles,
-contracción y vida media de las estadísticas, k del árbitro, contracción del total sin línea, factores del rival y vida
-media de las props); Δ de las métricas objetivo con IC bootstrap por días en la selección (63 → 7 días antes) y en una
-ventana fresca que ninguna ronda anterior ha visto. Solo se adopta con IC < 0 en la selección, Δ ≤ 0 en la fresca y
-nada significativamente peor; todo queda en `data-store/learning/tuning-log.json`. El núcleo lee esos parámetros con
-`modelParam(id, valorDelCódigo)` (`pipeline/learning/overrides.ts`): sin `params.json` la salida es idéntica byte a
-byte. El build y `eval-model` cargan `params.json` al arrancar (la caché de la línea base incluye las sobrescrituras), así
-que en el banco `production` es siempre el campeón vigente.
+del núcleo con una regla **pre-registrada el 3-dic-2026** (cabecera de `pipeline/learning/autotune.ts`, con dos
+enmiendas fechadas debajo, sin borrar el texto original):
+
+- **Campeón** = producción con las sobrescrituras de `data-store/learning/params.json`; **aspirantes** = los dos vecinos
+  en la rejilla de cada parámetro del turno (uno en los extremos). Registro en `pipeline/learning/params.ts`, 12
+  parámetros en 4 turnos de 3: turno 0 = K del Elo, contracción de las tasas de estadísticas (`stats.priorN`) y k del
+  árbitro en tarjetas; turno 1 = ξ del Dixon-Coles, vida media de las estadísticas y k del árbitro en faltas; turno 2 =
+  ventaja de campo del Elo, contracción del total sin línea de la casa (`totals.s`) y contracción del nivel propio en
+  las props; turno 3 = vida media de las tasas por 90, contracción de la media de la competición y contracción de lo
+  que concede el rival en las props.
+- **Rotación**: turno = (semanas completas desde el lunes 29-dic-2025 00:00 UTC) mod 4, sin reiniciar con el año (en
+  2026 es la semana ISO − 1; r-2026-12-03, semana ISO 49, fue del turno 0). Cada parámetro se revisa una vez cada 4
+  semanas.
+- **Ventanas** (inicio del partido, UTC, resultado a 90'): selección = [ahora − 63 d, ahora − 7 d); fresca =
+  [max(ahora − 7 d, ronda anterior), ahora), que ninguna ronda anterior ha visto. Δ de las métricas objetivo de cada
+  parámetro con IC 95 % bootstrap por días (1.000 réplicas, semilla del banco), solo en su segmento si lo tiene: los del
+  árbitro en `arbitro-conocido` y `totals.s` en `sin-linea-goles` (enmienda 2, punto c).
+- **Decisión**: «sin datos» si n < 300 en la selección o < 60 en la fresca; si no, solo pasa con IC 95 % < 0 en la
+  selección, el límite corregido de Bonferroni < 0 (cuantil 1 − 0,025/m del mismo bootstrap con m aspirantes,
+  tomado con el estadístico de orden por arriba: con m = 6, la 996.ª de 1.000 réplicas, el 99,6 %; enmiendas 1 y 2b),
+  Δ ≤ 0 en la fresca y ninguna métrica principal del banco significativamente peor en ninguna de las dos ventanas.
+  Entre todos los que pasan se adopta **como mucho uno por ronda**, el de Δ de selección más negativo (enmienda 2a).
+- **Registro**: cada ronda, también sin adopciones, se añade a `data-store/learning/tuning-log.json`; cada adopción, al
+  historial de `params.json`, y pasa a ser el campeón desde el siguiente build.
+
+El núcleo lee esos parámetros con `modelParam(id, valorDelCódigo)` (`pipeline/learning/overrides.ts`): sin
+`params.json` la salida es idéntica byte a byte. El build y `eval-model` cargan `params.json` al arrancar (la caché de
+la línea base incluye las sobrescrituras), así que en el banco `production` es siempre el campeón vigente. `learn:tune`
+se niega a ejecutar una ronda (código 1, sin escribir nada) si `params.json` tiene un valor fuera de la rejilla; el
+build solo lo avisa e ignora ese valor. Para probarlo sin tocar el estado real:
+`npm run learn:tune -- --dry-run --state-dir=/tmp/estado-prueba` (las opciones van después de `--`; `--now` y
+`--params` solo se aceptan con `--dry-run`).
 
 **Es un protocolo distinto del de este banco, no una excepción a él.** El protocolo anti-autoengaño de arriba es de
 **una sola vez**: ajuste en `tuning` (T1 + T2), confirmación en `prev` y una única mirada al holdout fijo
-(2026-09-16 en adelante) con `--final`. El autoajuste es un protocolo **hacia delante**: no usa las ventanas `tuning`,
-`prev` ni el holdout, no llama a `eval-model` con `--final` ni escribe en `.cache/holdout-looks.log`; sus ventanas
-se mueven con la fecha de cada ronda y su confirmación es una ventana fresca disjunta de todas las rondas anteriores.
-Por eso sus decisiones no «gastan» el holdout ni cuentan como miradas a él, y al revés: una variante a mano sigue
-necesitando su propio protocolo (abajo) aunque toque un parámetro del registro. Tampoco usa los ganchos de
-`ModelVariant`: el aspirante es el código de producción con un valor cambiado (`withOverrides`), porque los ganchos no
-llegan a todo (p. ej. `stats.priorN` también entra en los factores del rival de las props); `benchHook` en el registro
-solo documenta el gancho más cercano. Como cada aspirante ejecuta el núcleo sin cambios, no hace falta la comprobación
-de fuga. La evidencia en vivo (registro congelado en el saque inicial, `data-store/ledger/`) es la tercera pieza: no
-decide nada, solo muestra en `/aprendizaje` si el rendimiento real mejora semana a semana.
+(2026-09-16 en adelante) con `--final`. El autoajuste es un protocolo **hacia delante**: no usa las ventanas `tuning`
+ni `prev`, no llama a `eval-model` con `--final` ni escribe en `.cache/holdout-looks.log`; sus ventanas se mueven con la
+fecha de cada ronda y su confirmación es una ventana fresca disjunta de todas las rondas anteriores. Tampoco usa los
+ganchos de `ModelVariant`: el aspirante es el código de producción con un valor cambiado (`withOverrides`), porque los
+ganchos no llegan a todo (p. ej. `stats.priorN` también entra en los factores del rival de las props); `benchHook` en
+el registro solo documenta el gancho más cercano. Como cada aspirante ejecuta el núcleo sin cambios, no hace falta la
+comprobación de fuga. La evidencia en vivo (registro congelado en el saque inicial, `data-store/ledger/`) es la tercera
+pieza: no decide nada, solo muestra en `/aprendizaje` si el rendimiento real mejora semana a semana.
+
+**Relación con el holdout (importante).** Las ventanas del autoajuste caen siempre **dentro** del holdout, porque el
+holdout no tiene fecha final (2026-09-16 en adelante): la primera ronda (r-2026-12-03) ya eligió entre aspirantes con
+partidos del 1-oct al 26-nov y las siguientes seguirán avanzando. Las dos miradas del 22 y del 26-nov-2026 siguen siendo
+válidas como resultados con fecha (se hicieron antes de cualquier ajuste con esos partidos), pero **desde el 3-dic-2026
+el holdout deja de servir como conjunto de prueba intacto**: una evaluación nueva con `--final` estaría midiendo sobre
+partidos con los que ya se han elegido parámetros. Una variante a mano futura necesita su propio protocolo (abajo)
+aunque toque un parámetro del registro, y un **holdout nuevo, pre-registrado con fecha** antes de mirarlo. Hay que
+tener en cuenta que el autoajuste usa cada partido en la primera ronda después de jugarse (primero en la ventana
+fresca, luego en la de selección), así que cualquier periodo futuro deja de estar intacto en cuanto pasa una ronda: ese
+holdout nuevo tendrá que mirarse antes, con el autoajuste en pausa, o diciendo claramente que no está intacto.
+`eval-model --final` no impide nada de esto: es una regla de este documento.
 
 ## Llevar una variante a producción
 
 Solo el agente de combinación: `npx tsx pipeline/build.ts --variant=<nombre> --out=<directorio>` publica con la
 variante en un directorio aparte para revisar los JSON (no lo uses para `public/data`). La integración definitiva se hace
-en el núcleo (`MODEL` en `pipeline/config.ts` o el código correspondiente), con la cifra del holdout mirada una vez.
+en el núcleo (`MODEL` en `pipeline/config.ts` o el código correspondiente), con la cifra del holdout mirada una vez (desde el 3-dic-2026, un holdout
+nuevo pre-registrado: ver «Relación con el holdout»).

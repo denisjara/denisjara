@@ -605,14 +605,9 @@ function LearningTeaser({ learning }: { learning: NonNullable<HomeFile['learning
             {r ? (
               <>
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">Última revisión · {shortDate(r.at)}</div>
-                <p className="mt-0.5 leading-relaxed">
-                  {r.adopted ? (
-                    <span className="font-semibold text-pos">{r.adopted === 1 ? '1 cambio adoptado' : `${int(r.adopted)} cambios adoptados`}</span>
-                  ) : (
-                    <span className="font-semibold text-ink-1">Ningún cambio</span>
-                  )}{' '}
-                  de {plural(r.tested, 'prueba')}: {r.adopted ? 'mejoró con evidencia y se confirmó en partidos nuevos.' : 'ninguna mejoró con evidencia suficiente, así que no se toca nada.'}
-                </p>
+                {/* el resumen lo redacta el pipeline con la misma regla que la página (roundSummary): nunca dice «ninguna
+                    mejora» cuando una prueba mejoró su objetivo y la descartó otra comprobación */}
+                <p className={cx('mt-0.5 leading-relaxed', r.adopted ? 'font-semibold text-pos' : 'text-ink-1')}>{localizeDecimals(r.text)}</p>
               </>
             ) : (
               <p>La primera revisión semanal de los ajustes todavía no se ha hecho.</p>

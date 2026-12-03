@@ -24,7 +24,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MODEL, OUTPUT_DIR } from '../pipeline/config';
+import { ROTATION_SLOTS, TUNABLE_PARAMS } from '../pipeline/learning/params';
 import { poissonCdf } from '../src/lib/models';
+import { LEARNING_MAX_GAP_HOURS, LEARNING_PARAM_ID_RE, LEARNING_ROUTE_RE, LEARNING_VERSION_RE } from '../src/types/data';
 
 /** Goles máximos de la matriz completa del modelo (scoreMatrix por defecto 0..10), antes de recortarla para publicar. */
 const MODEL_MATRIX_GOALS = 10;
@@ -1910,9 +1912,14 @@ function learningScoresRefine(v: Record<string, unknown>, at: string, c: Ctx): v
 }
 const learningScores = obj(learningScoresFields.req, learningScoresFields.opt, learningScoresRefine);
 
+/** `partial` solo existe como `true` (semana sin terminar en generatedAt; se comprueba en learningFile) */
+const onlyTrue: Check = (v, at, c) => {
+  if (v !== true) fail(c, at, `solo puede ser true, recibido ${JSON.stringify(v)}`);
+};
+
 const learningWeek = obj(
   { ...learningScoresFields.req, week: isoWeekStr, from: dayStr, to: dayStr },
-  learningScoresFields.opt,
+  { ...learningScoresFields.opt, partial: onlyTrue },
   (v, at, c) => {
     learningScoresRefine(v, at, c);
     const from = Date.parse(`${String(v.from)}T00:00:00Z`);
@@ -1936,7 +1943,7 @@ function learningWeeks(): Check {
 }
 
 const learningVersion = obj(
-  { ...learningScoresFields.req, version: str({ nonEmpty: true, pattern: /^[A-Za-z0-9._-]{1,40}\+[A-Za-z0-9._-]{1,40}$/ }), code: str({ nonEmpty: true }), params: str({ nonEmpty: true }), from: dayStr, to: dayStr },
+  { ...learningScoresFields.req, version: str({ nonEmpty: true, pattern: LEARNING_VERSION_RE }), code: str({ nonEmpty: true }), params: str({ nonEmpty: true }), from: dayStr, to: dayStr },
   learningScoresFields.opt,
   (v, at, c) => {
     learningScoresRefine(v, at, c);
@@ -1983,6 +1990,7 @@ const learningLive = obj(
     records: count,
     settled: count,
     pending: count,
+    voided: count,
     weeks: learningWeeks(),
     byVersion: arr(learningVersion, { max: 12 }),
     calibration: obj({ x12: arr(calibrationBin, { max: 10 }), ou25: arr(calibrationBin, { max: 10 }) }),
@@ -1991,7 +1999,10 @@ const learningLive = obj(
   { since: iso, totals: learningScores, last7: learningScores },
   (v, at, c) => {
     const settled = v.settled as number;
-    if ((v.settled as number) + (v.pending as number) !== v.records) fail(c, at, `settled (${String(v.settled)}) + pending (${String(v.pending)}) ≠ records (${String(v.records)})`);
+    // cada registro es exactamente uno de: liquidado, pendiente o anulado
+    if ((v.settled as number) + (v.pending as number) + (v.voided as number) !== v.records) {
+      fail(c, at, `settled (${String(v.settled)}) + pending (${String(v.pending)}) + voided (${String(v.voided)}) ≠ records (${String(v.records)})`);
+    }
     const totals = isObj(v.totals) ? v.totals : undefined;
     if (settled > 0 && !totals) fail(c, at, 'hay registros liquidados pero no totals');
     if (!settled && totals) fail(c, at, 'totals sin registros liquidados');
@@ -2016,7 +2027,8 @@ const learningWindow = obj({ n: count }, { delta: num(), ciLow: num(), ciHigh: n
 
 const learningChallenger = obj(
   {
-    paramId: str({ nonEmpty: true }),
+    // también ids que ya no están en el registro (rondas antiguas: etiqueta = id)
+    paramId: str({ nonEmpty: true, pattern: LEARNING_PARAM_ID_RE }),
     label: str({ nonEmpty: true }),
     from: num(),
     to: num(),
@@ -2046,7 +2058,7 @@ const learningRoundCheck = obj(
   {
     id: str({ nonEmpty: true }),
     at: iso,
-    slot: num({ min: 0, int: true }),
+    slot: num({ min: 0, max: ROTATION_SLOTS - 1, int: true }),
     windows: obj({ select: obj({ from: iso, to: iso, n: count }), fresh: obj({ from: iso, to: iso, n: count }) }),
     tested: arr(learningChallenger, { max: 40 }),
     adopted: arr(str({ nonEmpty: true }), { max: 40 }),
@@ -2067,7 +2079,7 @@ const learningTuningCheck = obj(
     params: arr(
       obj(
         {
-          id: str({ nonEmpty: true }),
+          id: str({ nonEmpty: true, pattern: LEARNING_PARAM_ID_RE }),
           label: str({ nonEmpty: true }),
           description: str({ nonEmpty: true }),
           value: num(),
@@ -2075,7 +2087,7 @@ const learningTuningCheck = obj(
           valueText: str({ nonEmpty: true }),
           defaultText: str({ nonEmpty: true }),
           tuned: bool,
-          slot: num({ min: 0, int: true }),
+          slot: num({ min: 0, max: ROTATION_SLOTS - 1, int: true }),
         },
         {},
         (v, at, c) => {
@@ -2085,7 +2097,8 @@ const learningTuningCheck = obj(
       { min: 1, max: 100 },
     ),
     rounds: arr(learningRoundCheck, { max: 12 }),
-    history: arr(obj({ at: iso, paramId: str({ nonEmpty: true }), label: str({ nonEmpty: true }), from: num(), to: num(), roundId: str({ nonEmpty: true }) }), { max: 50 }),
+    // historial: también parámetros que ya no están en el registro (etiqueta = id)
+    history: arr(obj({ at: iso, paramId: str({ nonEmpty: true, pattern: LEARNING_PARAM_ID_RE }), label: str({ nonEmpty: true }), from: num(), to: num(), roundId: str({ nonEmpty: true }) }), { max: 50 }),
     nextParams: arr(str({ nonEmpty: true }), { max: 20 }),
     rule: arr(str({ nonEmpty: true }), { min: 1 }),
   },
@@ -2093,6 +2106,9 @@ const learningTuningCheck = obj(
   (v, at, c) => {
     const ids = Array.isArray(v.params) ? v.params.map((p) => (isObj(p) ? p.id : undefined)) : [];
     if (new Set(ids).size !== ids.length) fail(c, `${at}.params`, 'ids repetidos');
+    // params = exactamente el registro actual (pipeline/learning/params.ts), en su orden
+    const registry = TUNABLE_PARAMS.map((p) => p.id);
+    if (ids.length !== registry.length || ids.some((id, i) => id !== registry[i])) fail(c, `${at}.params`, `no coinciden con el registro de parámetros (${registry.join(', ')})`);
     if (Array.isArray(v.nextParams)) for (const id of v.nextParams) if (!ids.includes(id)) fail(c, `${at}.nextParams`, `parámetro desconocido ${String(id)}`);
     const rounds = Array.isArray(v.rounds) ? v.rounds.filter(isObj) : [];
     for (let i = 1; i < rounds.length; i++) if (!(Date.parse(String(rounds[i].at)) <= Date.parse(String(rounds[i - 1].at)))) {
@@ -2100,13 +2116,22 @@ const learningTuningCheck = obj(
       break;
     }
     if (new Set(rounds.map((r) => r.id)).size !== rounds.length) fail(c, `${at}.rounds`, 'ids de ronda repetidos');
-    for (const r of rounds) for (const t of Array.isArray(r.tested) ? r.tested.filter(isObj) : []) if (!ids.includes(t.paramId)) fail(c, `${at}.rounds`, `ronda ${String(r.id)}: parámetro desconocido ${String(t.paramId)}`);
+    // un aspirante de una ronda antigua puede ser de un parámetro que ya no está en el registro (su etiqueta es el id):
+    // el patrón del id se comprueba en learningChallenger; los del registro llevan su etiqueta
+    const labels = new Map((Array.isArray(v.params) ? v.params.filter(isObj) : []).map((p) => [p.id, p.label]));
+    for (const r of rounds) {
+      for (const t of Array.isArray(r.tested) ? r.tested.filter(isObj) : []) {
+        const label = labels.get(t.paramId);
+        if (label !== undefined ? t.label !== label : t.label !== t.paramId) fail(c, `${at}.rounds`, `ronda ${String(r.id)}: etiqueta de ${String(t.paramId)} distinta de la del registro (o del id si ya no está)`);
+      }
+    }
   },
 );
 
 const learningUpdates = obj(
   { generatedAt: iso, recentBuilds: arr(iso, { max: 48 }) },
-  { dataUpdatedAt: iso, medianGapHours: nonNeg, maxGapHours: nonNeg },
+  // huecos entre builds de los últimos 7 días: nunca más de LEARNING_MAX_GAP_HOURS
+  { dataUpdatedAt: iso, medianGapHours: num({ min: 0, max: LEARNING_MAX_GAP_HOURS }), maxGapHours: num({ min: 0, max: LEARNING_MAX_GAP_HOURS }) },
   (v, at, c) => {
     const b = Array.isArray(v.recentBuilds) ? v.recentBuilds.map((x) => Date.parse(String(x))) : [];
     for (let i = 1; i < b.length; i++) if (!(b[i] < b[i - 1])) {
@@ -2125,7 +2150,8 @@ const learningFile = obj(
     backtest: learningBacktest,
     tuning: learningTuningCheck,
     updates: learningUpdates,
-    links: arr(obj({ label: str({ nonEmpty: true }), route: str({ pattern: /^\/[a-z0-9/-]*$/ }), description: str({ nonEmpty: true }) }), { max: 20 }),
+    // rutas de la app («/hoy»): una sola barra inicial (nunca «//host/…», que React Router trata como URL externa)
+    links: arr(obj({ label: str({ nonEmpty: true }), route: str({ pattern: LEARNING_ROUTE_RE }), description: str({ nonEmpty: true }) }), { max: 20 }),
     notes: arr(str({ nonEmpty: true }), { min: 1, max: 20 }),
   },
   {},
@@ -2136,6 +2162,18 @@ const learningFile = obj(
     if (builds.some((b) => Date.parse(String(b)) > gen + 60_000)) fail(c, `${at}.updates.recentBuilds`, 'build posterior a generatedAt');
     const live = isObj(v.live) ? v.live : {};
     if (Array.isArray(live.weeks) && live.weeks.some((w) => isObj(w) && Date.parse(`${String(w.from)}T00:00:00Z`) > gen)) fail(c, `${at}.live.weeks`, 'semana futura');
+    // semana «en curso»: partial = true si y solo si la semana ISO no había terminado en generatedAt
+    const bt = isObj(v.backtest) ? v.backtest : {};
+    for (const [key, weeks] of [['live', live.weeks], ['backtest', bt.weeks]] as const) {
+      if (!Array.isArray(weeks) || !Number.isFinite(gen)) continue;
+      weeks.forEach((w, i) => {
+        if (!isObj(w)) return;
+        const end = Date.parse(`${String(w.from)}T00:00:00Z`) + 7 * 86_400_000;
+        if (!Number.isFinite(end)) return;
+        if (end > gen && w.partial !== true) fail(c, `${at}.${key}.weeks[${i}]`, 'semana sin terminar en generatedAt sin «partial»');
+        if (end <= gen && w.partial !== undefined) fail(c, `${at}.${key}.weeks[${i}].partial`, 'semana ya terminada marcada «en curso»');
+      });
+    }
   },
 );
 

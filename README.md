@@ -1,6 +1,6 @@
 ## FutStat Lab — analítica y predicción de fútbol
 
-[![Actualización diaria](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml/badge.svg)](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml)
+[![Actualización automática](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml/badge.svg)](https://github.com/denisjara/denisjara/actions/workflows/futstat-daily.yml)
 
 Dashboard de fútbol que se actualiza solo, aproximadamente cada hora: partidos populares, una sección por cada liga
 y competición, análisis de cada partido con mercados al estilo de una casa de apuestas, estado de forma de

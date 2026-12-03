@@ -18,6 +18,7 @@ import type {
   LearningWeek,
   Prob1X2,
 } from '../../src/types/data';
+import { LEARNING_VERSION_RE } from '../../src/types/data';
 import { argmax3, brier3, calibration, devig, logLoss3, mulberry32, rps3 } from '../../src/lib/models';
 import { LEDGER_STAT_LINES, splitVersion, type LedgerRecord } from './ledger';
 
@@ -65,10 +66,10 @@ function lineBrier(over: Record<string, number> | undefined, lines: readonly num
   return mean(bs);
 }
 
-/** Registro liquidado → ítem puntuable (undefined si aún no tiene resultado). */
+/** Registro liquidado → ítem puntuable (undefined si aún no tiene resultado o está anulado: `closed`). */
 export function scoredFromRecord(r: LedgerRecord): ScoredItem | undefined {
   const s = r.result;
-  if (!s) return undefined;
+  if (!s || r.closed) return undefined;
   const [h, d, a] = r.pred.p;
   const tot = h + d + a;
   const p = { home: h / tot, draw: d / tot, away: a / tot };
@@ -155,8 +156,12 @@ export function isoWeek(t: number): string {
 
 const dayStr = (t: number) => new Date(t).toISOString().slice(0, 10);
 
-/** Puntuaciones por semana ISO, la más reciente PRIMERO (máx. `max`). */
-export function weeklyScores(items: readonly ScoredItem[], max = 26): LearningWeek[] {
+/**
+ * Puntuaciones por semana ISO, la más reciente PRIMERO (máx. `max`). from/to son siempre el lunes y el domingo de la
+ * semana completa; con `asOf` (ms, el generatedAt publicado), una semana que aún no había terminado lleva `partial: true`
+ * (solo cuenta los partidos jugados hasta entonces: «en curso»).
+ */
+export function weeklyScores(items: readonly ScoredItem[], max = 26, asOf?: number): LearningWeek[] {
   const byWeek = new Map<number, ScoredItem[]>();
   for (const i of items) {
     const k = mondayOf(i.t);
@@ -165,14 +170,27 @@ export function weeklyScores(items: readonly ScoredItem[], max = 26): LearningWe
   return [...byWeek.keys()]
     .sort((a, b) => b - a)
     .slice(0, max)
-    .map((k) => ({ week: isoWeek(k), from: dayStr(k), to: dayStr(k + 6 * DAY_MS), ...scoresOf(byWeek.get(k)!)! }));
+    .map((k) => {
+      const w: LearningWeek = { week: isoWeek(k), from: dayStr(k), to: dayStr(k + 6 * DAY_MS), ...scoresOf(byWeek.get(k)!)! };
+      if (asOf !== undefined && isPartialWeek(k, asOf)) w.partial = true;
+      return w;
+    });
 }
+
+/** ¿La semana del lunes `monday` (ms) aún no había terminado en `asOf` (ms)? */
+export function isPartialWeek(monday: number, asOf: number): boolean {
+  return monday + 7 * DAY_MS > asOf;
+}
+
+/** Versión publicable: «código+parámetros» válida o, si no (registro anómalo), un grupo común «desconocida». */
+export const UNKNOWN_VERSION = 'desconocida+desconocida';
+const publicVersion = (v: string | undefined): string => (typeof v === 'string' && LEARNING_VERSION_RE.test(v) ? v : UNKNOWN_VERSION);
 
 /** Puntuaciones por versión del modelo, la más reciente (por último partido) PRIMERO (máx. `max`). */
 export function versionScores(items: readonly ScoredItem[], max = 12): LearningVersionRow[] {
   const byV = new Map<string, ScoredItem[]>();
   for (const i of items) {
-    const v = i.version ?? 'desconocida';
+    const v = publicVersion(i.version);
     (byV.get(v) ?? byV.set(v, []).get(v)!).push(i);
   }
   return [...byV.entries()]

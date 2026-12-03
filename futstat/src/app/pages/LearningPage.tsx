@@ -3,7 +3,7 @@ import { Activity, BookOpenCheck, Gavel, GraduationCap, History, Lock, RefreshCw
 import { Disclaimer, ErrorState, PageHeader, PageSkeleton, Section, cx } from '../components';
 import { useLearning } from '../lib/data';
 import { useNow, useReducedMotion } from '../lib/hooks';
-import { dateTime, int, plural } from '../lib/format';
+import { dateTime, plural } from '../lib/format';
 import { BacktestBlock, CadenceStrip, HowItLearns, LinksList, LiveBlock, NextReview, ParamsList, RoundsTimeline, RuleList, StatusHero } from './learning/parts';
 
 const JUMPS = [
@@ -60,7 +60,9 @@ export default function LearningPage() {
   const sectionCls = 'scroll-mt-24';
 
   return (
-    <div className="space-y-10">
+    // break-words: un texto largo sin espacios de learning.json (motivo, objetivo, nota…) se parte en su bloque en vez de
+    // ensanchar toda la página en el móvil; los elementos flex que lo necesitan llevan además min-w-0 [overflow-wrap:anywhere]
+    <div className="space-y-10 break-words">
       <div className="space-y-6">
         <PageHeader
           eyebrow="Registro en vivo · revisión semanal"
@@ -122,9 +124,9 @@ export default function LearningPage() {
         id="backtest"
         className={sectionCls}
         eyebrow="Reconstruido (backtest)"
-        title="Backtest de la temporada"
+        title="Backtest de las últimas semanas"
         icon={<RefreshCw />}
-        description="Partidos ya jugados predichos de nuevo con los datos anteriores a cada uno. Sirve de referencia mientras el registro en vivo es joven, pero es una reconstrucción: por eso va aparte y nunca se mezcla con él."
+        description="Partidos de las últimas semanas predichos de nuevo con los datos anteriores a cada uno. Sirve de referencia mientras el registro en vivo es joven, pero es una reconstrucción: por eso va aparte y nunca se mezcla con él."
       >
         <BacktestBlock backtest={backtest} />
       </Section>
@@ -141,7 +143,7 @@ export default function LearningPage() {
 
       <p className={cx('flex items-start gap-1.5 text-[12px] text-ink-3')}>
         <GraduationCap className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        Generado el {dateTime(data.generatedAt)} · {int(live.records)} predicciones en el registro. El rendimiento pasado no garantiza resultados futuros.
+        Generado el {dateTime(data.generatedAt)} · {plural(live.records, 'predicción', 'predicciones')} en el registro. El rendimiento pasado no garantiza resultados futuros.
       </p>
       <Disclaimer compact />
     </div>
