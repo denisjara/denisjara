@@ -73,7 +73,7 @@ function runLength(views: TeamView[], pred: (v: TeamView) => boolean): number {
  * Rachas legibles (español) a partir de los partidos cronológicos (el más reciente al final). Máximo 6.
  * Umbrales: victorias/derrotas >= 3, invicto/sin ganar >= 4 (y mayor que la racha de victorias/derrotas),
  * marcando >= 4, sin marcar >= 2, porterías a cero >= 2, sin portería a cero >= 4,
- * Over/Under 2.5 y ambos marcan en >= 5 de los últimos 6.
+ * más/menos de 2,5 goles («Más de 2,5 goles en 5 de 6», con coma decimal) y ambos marcan en >= 5 de los últimos 6.
  */
 export function computeStreaks(views: TeamView[]): string[] {
   const out: string[] = [];
@@ -98,8 +98,8 @@ export function computeStreaks(views: TeamView[]): string[] {
   const n = last6.length;
   if (n >= 5) {
     const over = last6.filter((v) => v.gf + v.ga > 2.5).length;
-    if (over >= n - 1) out.push(`Over 2.5 en ${over} de ${n}`);
-    else if (over <= 1) out.push(`Under 2.5 en ${n - over} de ${n}`);
+    if (over >= n - 1) out.push(`Más de 2,5 goles en ${over} de ${n}`);
+    else if (over <= 1) out.push(`Menos de 2,5 goles en ${n - over} de ${n}`);
     const btts = last6.filter((v) => v.gf > 0 && v.ga > 0).length;
     if (btts >= n - 1) out.push(`Ambos marcan en ${btts} de ${n}`);
     else if (btts <= 1) out.push(`No marcan ambos en ${n - btts} de ${n}`);

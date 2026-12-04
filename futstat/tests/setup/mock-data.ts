@@ -16,6 +16,16 @@ function learningIsCurrent(file: string): boolean {
   }
 }
 
+/** model.json con el contrato actual (backtest con mercado ⇒ modelOnMarket, la comparación pareada): uno anterior se regenera. */
+function modelIsCurrent(file: string): boolean {
+  try {
+    const bt = (JSON.parse(fs.readFileSync(file, 'utf8')) as { backtest?: { market?: unknown; modelOnMarket?: unknown } }).backtest;
+    return !!bt && (!bt.market || typeof bt.modelOnMarket === 'object');
+  } catch {
+    return false;
+  }
+}
+
 export default async function setup(): Promise<void> {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
   // confidence.json: datos de prueba generados antes de los pronósticos de alta confianza → se regeneran
@@ -24,7 +34,8 @@ export default async function setup(): Promise<void> {
     fs.existsSync(path.join(dir, 'meta.json')) &&
     fs.existsSync(path.join(dir, 'confidence.json')) &&
     fs.existsSync(path.join(dir, 'combo6.json')) &&
-    learningIsCurrent(path.join(dir, 'learning.json'))
+    learningIsCurrent(path.join(dir, 'learning.json')) &&
+    modelIsCurrent(path.join(dir, 'model.json'))
   ) {
     return;
   }

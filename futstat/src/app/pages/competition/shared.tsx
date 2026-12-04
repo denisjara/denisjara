@@ -145,7 +145,8 @@ export function HitSummary({ matches }: { matches: MatchSummary[] }) {
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-surface-2/70 px-3 py-2.5 sm:px-4">
       <span className="text-[13px] text-ink-2">
-        El modelo acertó <strong className="font-semibold text-ink-1">{hits}</strong> de <strong className="font-semibold text-ink-1">{judged.length}</strong> pronósticos 1X2
+        El modelo acertó <strong className="font-semibold text-ink-1">{int(hits)}</strong> de <strong className="font-semibold text-ink-1">{int(judged.length)}</strong>{' '}
+        {judged.length === 1 ? 'pronóstico' : 'pronósticos'} 1X2
       </span>
       <span className="inline-flex items-center gap-2">
         <span className="font-display text-[22px] font-extrabold leading-none text-ink-1">{pct(hits / judged.length)}</span>

@@ -37,7 +37,10 @@ export interface LineChartProps {
    * el alto del gráfico como si fuera grande. Sin efecto con `yDomain`.
    */
   minSpan?: number;
-  /** límites que la apertura por `minSpan` no cruza (p. ej. [0, 1] para probabilidades y errores acotados) */
+  /**
+   * rango posible de la métrica (p. ej. [0, 1] para probabilidades y errores acotados): el eje automático no lo cruza,
+   * ni por el relleno ni por la apertura de `minSpan`
+   */
   yLimits?: [number, number];
   /** líneas de referencia horizontales (media de liga, 50%...) */
   refLines?: { y: number; label: string }[];
@@ -173,23 +176,27 @@ export function yAxisTicks(lo: number, hi: number, fmt: (v: number) => string, o
 }
 
 /**
- * Dominio Y con un alto mínimo `minSpan` (abierto alrededor del centro) sin cruzar `limits`. Si los límites dejan menos
- * hueco que `minSpan`, el dominio es el de los límites.
+ * Dominio Y automático dentro de `limits` y con un alto mínimo `minSpan`. Primero el dominio (datos + relleno) se recorta
+ * a los límites: el relleno nunca lleva el eje a valores imposibles (acierto por encima del 100 % o por debajo del 0 %).
+ * Después, si queda más bajo que `minSpan`, se abre alrededor de su centro desplazándose para no cruzar los límites; si
+ * los límites dejan menos hueco que `minSpan`, el dominio es el de los límites. Un dominio que ya cae fuera de los
+ * límites (datos imposibles) no se toca.
  */
 export function withMinSpan(lo: number, hi: number, minSpan: number | undefined, limits?: [number, number]): [number, number] {
-  if (!(typeof minSpan === 'number' && Number.isFinite(minSpan) && minSpan > 0) || hi - lo >= minSpan) return [lo, hi];
-  const mid = (lo + hi) / 2;
-  let a = mid - minSpan / 2;
-  let b = mid + minSpan / 2;
-  if (limits) {
-    const [l0, l1] = limits;
+  const [l0, l1] = limits && limits[1] > limits[0] ? limits : [-Infinity, Infinity];
+  let a = Math.max(lo, l0);
+  let b = Math.min(hi, l1);
+  if (!(b >= a)) return [lo, hi];
+  if (typeof minSpan === 'number' && Number.isFinite(minSpan) && minSpan > 0 && b - a < minSpan) {
+    const mid = (a + b) / 2;
+    a = mid - minSpan / 2;
+    b = mid + minSpan / 2;
     if (a < l0) [a, b] = [l0, b + (l0 - a)];
     if (b > l1) [a, b] = [a - (b - l1), l1];
     a = Math.max(a, l0);
     b = Math.min(b, l1);
-    if (!(b > a)) return [lo, hi];
   }
-  return [Math.min(a, lo), Math.max(b, hi)];
+  return b > a ? [a, b] : [lo, hi];
 }
 
 /**
@@ -225,14 +232,17 @@ export function LineChart({ series, height = 180, yFormat = (v) => num(v, 0), xF
 
   let [ylo, yhi] = yDomain ?? [Math.min(...allY), Math.max(...allY)];
   if (!yDomain) {
+    const [dataLo, dataHi] = [ylo, yhi];
     // Rango prácticamente nulo (serie constante o diferencias por debajo de la precisión de coma flotante,
-    // p. ej. 1500 y 1500.0000000000002): se trata como constante y se rellena en proporción al valor.
+    // p. ej. 1500 y 1500.0000000000002): se trata como constante y se rellena en proporción al valor; con `minSpan`,
+    // sin relleno propio: lo abre withMinSpan (todos los puntos al 100 % → eje 90 %–100 %, nunca 96 %–104 %).
     const span = yhi - ylo;
     const flat = !(span > Math.max(Math.abs(ylo), Math.abs(yhi)) * 1e-9);
-    const padY = flat ? Math.abs(yhi) * 0.05 || 1 : span * 0.12;
-    ylo -= padY;
-    yhi += padY;
-    [ylo, yhi] = withMinSpan(ylo, yhi, minSpan, yLimits);
+    const padY = flat ? (minSpan && minSpan > 0 ? 0 : Math.abs(yhi) * 0.05 || 1) : span * 0.12;
+    [ylo, yhi] = withMinSpan(ylo - padY, yhi + padY, minSpan, yLimits);
+    // el recorte a los límites nunca deja fuera un dato
+    ylo = Math.min(ylo, dataLo);
+    yhi = Math.max(yhi, dataHi);
   }
   // Valores desbordados (±1e308…) no se pueden escalar: mejor un aviso que un SVG con coordenadas NaN.
   if (!Number.isFinite(ylo) || !Number.isFinite(yhi) || !(yhi > ylo)) return <div className={cx('text-[12px] text-ink-3', className)}>Sin datos suficientes</div>;

@@ -380,10 +380,18 @@ export function normFormBlock(b: unknown, fallbackTeam?: TeamRef): TeamFormBlock
     team,
     last: list(o.last, (f) => normFormMatch(f), 40),
     formString: str(o.formString),
-    streaks: strList(o.streaks, 20),
+    streaks: strList(o.streaks, 20).map(localizeStreak),
     eloTrend: numList(o.eloTrend, 60),
     venueSplit: { played: fin(vs.played), ppg: fin(vs.ppg), gf: fin(vs.gf), ga: fin(vs.ga) },
   } as unknown as TeamFormBlock;
+}
+
+/**
+ * Rachas publicadas antes de pasarlas al español en el pipeline («Over 2.5 en 6 de 6», «Under 2.5 en 5 de 6»): se
+ * leen como las de ahora («Más de 2,5 goles en 6 de 6», «Menos de 2,5 goles en 5 de 6»). El resto, igual.
+ */
+export function localizeStreak(s: string): string {
+  return s.replace(/^(Over|Under) (\d+)\.(\d+) en /, (_, k: string, a: string, b: string) => `${k === 'Over' ? 'Más' : 'Menos'} de ${a},${b} goles en `);
 }
 
 function normBacktest(b: unknown): BacktestSummary | undefined {
@@ -395,6 +403,7 @@ function normBacktest(b: unknown): BacktestSummary | undefined {
     elo: isObj(b.elo) ? b.elo : undefined,
     dixonColes: isObj(b.dixonColes) ? b.dixonColes : undefined,
     market: isObj(b.market) ? b.market : undefined,
+    modelOnMarket: isObj(b.modelOnMarket) ? b.modelOnMarket : undefined,
     calibration: list(b.calibration, (c) => (fin(c.predicted) !== undefined && fin(c.observed) !== undefined ? c : undefined), 100),
     roi: isObj(b.roi) ? b.roi : undefined,
     over25: isObj(b.over25) ? b.over25 : undefined,

@@ -82,6 +82,8 @@ export function runBacktest(items: BacktestItem[], baseline: Prob1X2, opts: Back
   const elo: { p: Prob1X2; outcome: Outcome3 }[] = [];
   const dc: { p: Prob1X2; outcome: Outcome3 }[] = [];
   const market: { p: Prob1X2; outcome: Outcome3 }[] = [];
+  /** el modelo en los MISMOS partidos que el mercado (con cuotas de cierre): comparación pareada */
+  const modelOnMarket: { p: Prob1X2; outcome: Outcome3 }[] = [];
   const base: { p: Prob1X2; outcome: Outcome3 }[] = [];
   const calib: { p: number; y: 0 | 1 }[] = [];
   const over: { p: number; y: 0 | 1 }[] = [];
@@ -107,7 +109,10 @@ export function runBacktest(items: BacktestItem[], baseline: Prob1X2, opts: Back
       const [h, d, a] = devig([it.closing.home, it.closing.draw, it.closing.away]);
       mk = { home: h, draw: d, away: a };
     }
-    if (validProb(mk)) market.push({ p: mk, outcome });
+    if (validProb(mk)) {
+      market.push({ p: mk, outcome });
+      modelOnMarket.push({ p, outcome });
+    }
     const total = s.home + s.away;
     if (it.pred.over25 !== undefined && Number.isFinite(it.pred.over25)) over.push({ p: it.pred.over25, y: total > 2.5 ? 1 : 0 });
     if (it.pred.btts !== undefined && Number.isFinite(it.pred.btts)) btts.push({ p: it.pred.btts, y: s.home > 0 && s.away > 0 ? 1 : 0 });
@@ -155,6 +160,7 @@ export function runBacktest(items: BacktestItem[], baseline: Prob1X2, opts: Back
   if (market.length) {
     summary.market = roundScore(scoreSet(market));
     summary.marketMatches = market.length;
+    summary.modelOnMarket = roundScore(scoreSet(modelOnMarket));
   }
   if (withOdds > 0) {
     summary.roi = {
@@ -225,6 +231,10 @@ export function mergeBacktests(list: BacktestSummary[]): BacktestSummary | undef
   if (mk) {
     out.market = mk;
     out.marketMatches = xs.reduce((s, b) => s + (b.marketMatches ?? 0), 0);
+    // el modelo en los partidos con cuotas, con los mismos pesos que el mercado (solo si todos los que tienen mercado lo
+    // traen: si no, los dos promedios no saldrían de los mismos partidos)
+    const paired = xs.every((b) => !b.market || !!b.modelOnMarket) ? wavg((b) => b.modelOnMarket, (b) => b.marketMatches ?? 0) : undefined;
+    if (paired) out.modelOnMarket = paired;
   }
   const rois = xs.map((b) => b.roi).filter((r): r is NonNullable<BacktestSummary['roi']> => !!r);
   if (rois.length) {

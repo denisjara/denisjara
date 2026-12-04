@@ -1,6 +1,8 @@
 /**
  * Marcadores en vivo: consulta el scoreboard público de ESPN (CORS abierto) para las competiciones con
- * partidos de hoy en ventana de juego, y devuelve marcador/estado por id de partido.
+ * partidos de hoy (o en vivo en los datos) en ventana de juego, y devuelve marcador/estado por id de partido.
+ * Mientras la primera consulta de un partido «en vivo» está en curso, lo marca en lib/staleness (setLiveAwaiting) para
+ * que no se dé por envejecido antes de tiempo.
  *
  * Diseñado para no molestar ni gastar batería/CPU:
  *  - Sondeo cada 60 s solo mientras hay partidos en ventana de juego; si no, se duerme hasta que empiece
@@ -16,11 +18,12 @@
  * Desactivado por defecto con VITE_DATA_DIR=mock-data (los ids falsos no existen en ESPN).
  * Forzar: VITE_LIVE=1 (activar) / VITE_LIVE=0 (desactivar).
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { MatchStatus, MatchSummary } from '../../types/data';
 import { DATA_DIR, useMeta } from './data';
 import { dayKey } from './format';
 import { reportError } from './errors';
+import { setLiveAwaiting } from './staleness';
 
 export const ESPN_SCOREBOARD = 'https://site.api.espn.com/apis/site/v2/sports/soccer';
 export const LIVE_POLL_MS = 60_000;
@@ -170,6 +173,8 @@ async function fetchScoreboard(slug: string, date: string, outer: AbortSignal): 
 
 const pageVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden';
 const online = () => typeof navigator === 'undefined' || navigator.onLine !== false;
+/** useLayoutEffect en el navegador; en el servidor (tests con renderToStaticMarkup), useEffect (que no se ejecuta). */
+const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 /**
  * Hook: marcadores en vivo para `matches` (los de hoy). Devuelve un mapa id → LiveScore solo con
@@ -188,12 +193,17 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
     return m;
   }, [meta]);
 
-  // Firma estable de los partidos relevantes (hoy, no terminados) para no reiniciar el ciclo en cada render.
+  // Primera consulta terminada (con o sin respuesta): vuelve a pintar quien usa el hook, porque sin lectura de ESPN el
+  // «en vivo» de los datos deja de estar «pendiente de confirmar» (lib/staleness, setLiveAwaiting).
+  const [, setChecked] = useState(0);
+
+  // Firma estable de los partidos relevantes (hoy o en vivo en los datos, no terminados) para no reiniciar el ciclo en
+  // cada render. Los «en vivo» de un día anterior (pasada la medianoche local) también se consultan.
   const signature = useMemo(() => {
     try {
       const today = dayKey(new Date());
       return (matches ?? [])
-        .filter((m) => m && typeof m.date === 'string' && dayKey(m.date) === today && !isFinal(m.status))
+        .filter((m) => m && typeof m.date === 'string' && (dayKey(m.date) === today || m.status === 'live') && !isFinal(m.status))
         .map((m) => `${m.id}:${m.compId}`)
         .sort()
         .join('|');
@@ -201,6 +211,19 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
       return '';
     }
   }, [matches]);
+
+  // Antes de pintar: los «en vivo» de los datos que se van a consultar quedan «pendientes de confirmar» y quien usa el
+  // hook (la cuenta «N en vivo» de la página incluida) vuelve a calcularse, así nunca asoma un «Sin actualizar» que la
+  // primera lectura de ESPN desmentiría. La consulta (efecto de abajo) los desmarca al terminar, con o sin respuesta.
+  useIsoLayoutEffect(() => {
+    if (!enabled || !signature || slugByComp.size === 0 || !pageVisible() || !online()) return;
+    const now = Date.now();
+    const ids = (matchesRef.current ?? []).filter((m) => m && m.status === 'live' && slugByComp.has(m.compId) && inPlayWindow(m, now)).map((m) => m.id);
+    if (!ids.length) return;
+    setLiveAwaiting(ids, true);
+    setChecked((c) => c + 1);
+    return () => setLiveAwaiting(ids, false);
+  }, [enabled, signature, slugByComp]);
 
   useEffect(() => {
     if (!enabled || !signature || slugByComp.size === 0) return;
@@ -212,6 +235,9 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
     let lastRun = 0;
     const ctrl = new AbortController();
     const finalIds = new Set<string>();
+    // partidos «en vivo» en los datos aún sin consultar en este ciclo de vida (marcados como pendientes de confirmar)
+    const awaiting = new Set<string>();
+    const checked = new Set<string>();
 
     const schedule = (ms: number) => {
       if (timer !== undefined) window.clearTimeout(timer);
@@ -249,6 +275,12 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
           return;
         }
         const wanted = new Set(list.map((m) => m.id));
+        // mientras no se haya consultado, un «en vivo» de los datos no se da por envejecido (sin parpadeo al abrir)
+        const pending = list.filter((m) => m.status === 'live' && !checked.has(m.id)).map((m) => m.id);
+        if (pending.length) {
+          for (const id of pending) awaiting.add(id);
+          setLiveAwaiting(pending, true);
+        }
         const pairs: [string, string][] = [];
         const seen = new Set<string>();
         for (const m of list) {
@@ -269,6 +301,13 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
         const found: Record<string, LiveScore> = {};
         const results = await Promise.all(batch.map(([slug, d]) => fetchScoreboard(slug, d, ctrl.signal)));
         if (!alive) return;
+        // consultados (con respuesta o sin ella): dejan de estar pendientes; los de competiciones que no entraron en
+        // este ciclo siguen pendientes hasta su turno
+        const inBatch = new Set(batch.map(([slug, d]) => `${slug}|${d}`));
+        const done = list.filter((m) => inBatch.has(`${slugByComp.get(m.compId)}|${espnDate(m.date)}`)).map((m) => m.id);
+        for (const id of done) checked.add(id);
+        const settled = done.filter((id) => awaiting.delete(id));
+        if (settled.length) setLiveAwaiting(settled, false);
         for (const json of results) {
           if (json === null) continue;
           ok++;
@@ -281,10 +320,18 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
         }
         failures = ok === 0 ? failures + 1 : 0;
         if (Object.keys(found).length) setScores((prev) => ({ ...prev, ...found }));
+        else if (settled.length) setChecked((c) => c + 1);
         schedule(liveBackoffMs(failures));
       } catch (e) {
         failures++;
         reportError('Marcadores en vivo', e);
+        // un fallo inesperado tampoco deja un «en vivo» pendiente de confirmar para siempre
+        if (alive && awaiting.size) {
+          for (const id of awaiting) checked.add(id);
+          setLiveAwaiting(awaiting, false);
+          awaiting.clear();
+          setChecked((c) => c + 1);
+        }
         schedule(liveBackoffMs(failures));
       } finally {
         running = false;
@@ -320,6 +367,7 @@ export function useLiveScores(matches: MatchSummary[] | undefined, opts: { enabl
     return () => {
       alive = false;
       ctrl.abort();
+      setLiveAwaiting(awaiting, false);
       if (timer !== undefined) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', resume);

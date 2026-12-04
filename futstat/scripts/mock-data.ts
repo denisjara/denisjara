@@ -1774,6 +1774,7 @@ function backtest(items: BtItem[], from: number, to: number): BacktestSummary {
     market: withMk.length ? rs(scoreSet(withMk.map((x) => ({ p: x.market!, outcome: x.outcome })))) : undefined,
     baseline: rs(scoreSet(items.map((x) => ({ p: base, outcome: x.outcome })))),
     marketMatches: withMk.length,
+    modelOnMarket: withMk.length ? rs(scoreSet(withMk.map((x) => ({ p: x.model, outcome: x.outcome })))) : undefined,
     calibration: calib,
     roi: bets ? { bets, staked: bets, profit: r(profit, 2), roi: r(profit / bets, 4), hitRate: r(wins / bets, 4), avgOdds: r(oddsSum / bets, 3) } : undefined,
     over25: bin(items.map((x) => x.over), items.map((x) => x.yOver)),

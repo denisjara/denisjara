@@ -332,7 +332,8 @@ describe('buildFormBlock', () => {
     expect(fb.streaks).toContain('3 victorias seguidas');
     expect(fb.streaks).toContain('Invicto en 4');
     expect(fb.streaks).toContain('Marca en los últimos 4');
-    expect(fb.streaks).toContain('Under 2.5 en 4 de 5');
+    expect(fb.streaks).toContain('Menos de 2,5 goles en 4 de 5');
+    expect(fb.streaks.join(' ')).not.toMatch(/Over|Under|\d\.\d/);
   });
 
   it('split por campo, Elo y tendencia', () => {

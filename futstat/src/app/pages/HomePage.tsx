@@ -12,8 +12,8 @@ import { LONGSHOT_DEFAULT_MIN_ODDS } from '../lib/longshots';
 import { combo6LegsByKickoff, combo6Started, combo6Totals } from '../lib/combo6';
 import { localizeDecimals } from '../lib/picks';
 import { groupMatchesByCompetition } from '../lib/competitions';
-import { ev as fmtEv, fromDayKey, int, kickoff, longDate, num, odds as fmtOdds, pct, plural, capitalize, relativeDay, shortDate, sumFinite } from '../lib/format';
-import { countLive, homeDays, isStaleLive, lastDataAt, rebaseHeadline, useClock, type HomeDays } from '../lib/staleness';
+import { dayKey, ev as fmtEv, int, kickoff, longDate, num, odds as fmtOdds, pct, plural, capitalize, relativeDay, shortDate, sumFinite } from '../lib/format';
+import { countLive, homeDays, isStaleLive, lastDataAt, localDayOf, rebaseHeadline, useClock, type HomeDays } from '../lib/staleness';
 import {
   Card,
   Combo6CategoryBadge,
@@ -96,9 +96,10 @@ function FocusMatch({ match: m }: { match: MatchSummary }) {
 }
 
 /**
- * Cabecera del día. La fecha y «hoy / mañana» siguen el día de los DATOS (`days`, de home.generatedAt): si no es hoy
- * (versión portátil sin conexión, web sin actualizar) se muestra ese día con un aviso ámbar y nunca se llama «hoy» a los
- * partidos de un día anterior.
+ * Cabecera del día. La fecha y «hoy / mañana» siguen el día en que se juegan los partidos de los DATOS en la zona del
+ * usuario (`days`, lib/staleness homeDays): si no es hoy (versión portátil sin conexión, web sin actualizar) se muestra
+ * ese día, con un aviso ámbar si los datos son de un día pasado, y nunca se llama «hoy» a los partidos de un día anterior
+ * ni «ayer» a los que se juegan hoy.
  */
 function DayHero({ home, liveCount, days }: { home: HomeFile; liveCount: number; days: HomeDays }) {
   const { data: meta } = useMeta();
@@ -162,7 +163,9 @@ function DayHero({ home, liveCount, days }: { home: HomeFile; liveCount: number;
             <KpiTile
               label="Acierto 1X2"
               value={mh ? pct(mh.accuracy) : '—'}
-              hint={mh ? `RPS ${num(mh.rps, 3)}${mh.marketRps ? ` · mercado ${num(mh.marketRps, 3)}` : ''}` : 'Backtest pendiente'}
+              // solo el RPS del modelo: el del mercado (marketRps) es de otros partidos (los que tienen cuotas) y no se compara
+              // con él; la comparación en los mismos partidos está en /modelo (y no cabe en esta tarjeta a 360 px)
+              hint={mh ? `RPS ${num(mh.rps, 3)}` : 'Backtest pendiente'}
               icon={<Target />}
             />
             <KpiTile
@@ -293,7 +296,8 @@ function DailyTeaser({ daily }: { daily: NonNullable<HomeFile['daily']> }) {
   const nowDate = useNow(60_000);
   const now = nowDate.getTime();
   const items = upcomingFirst(daily.top, now).slice(0, 4);
-  const day = fromDayKey(daily.date);
+  // el día de Madrid de los datos, como día del usuario (el de sus partidos aquí): en Auckland, «Hoy», no «Ayer»
+  const day = localDayOf(daily.date, daily.top.map((t) => t.match.date));
   const name = relativeDay(day, nowDate);
   const rel = name === 'Hoy' || name === 'Mañana';
   return (
@@ -310,7 +314,7 @@ function DailyTeaser({ daily }: { daily: NonNullable<HomeFile['daily']> }) {
         <ol className="divide-y divide-line/70">
           {items.map((t, i) => (
             <li key={`${t.match.id}-${t.pick.family}-${t.pick.selection}`}>
-              <DailyTopRow match={t.match} pick={t.pick} rank={i + 1} now={now} day={daily.date} />
+              <DailyTopRow match={t.match} pick={t.pick} rank={i + 1} now={now} day={dayKey(day)} />
             </li>
           ))}
         </ol>
@@ -334,7 +338,7 @@ function Combo6Teaser({ combo6 }: { combo6: NonNullable<HomeFile['combo6']> }) {
   const c = combo6.combo;
   const legs = combo6LegsByKickoff(c.legs);
   const t = combo6Totals(legs);
-  const day = fromDayKey(combo6.date);
+  const day = localDayOf(combo6.date, c.legs.map((l) => l.kickoff));
   const name = relativeDay(day, nowDate);
   const rel = name === 'Hoy' || name === 'Mañana';
   const shown = legs.slice(0, 5);
@@ -365,7 +369,7 @@ function Combo6Teaser({ combo6 }: { combo6: NonNullable<HomeFile['combo6']> }) {
             <span className="mt-1.5 block space-y-1">
               {shown.map((l) => (
                 <span key={`${l.matchId}-${l.selection}`} className="flex min-w-0 items-center gap-2 text-[12.5px]">
-                  <LegKickoff leg={{ date: l.kickoff }} now={now} day={combo6.date} className="w-[42px] text-2xs" />
+                  <LegKickoff leg={{ date: l.kickoff }} now={now} day={dayKey(day)} className="w-[42px] text-2xs" />
                   <Combo6CategoryBadge category={l.category} className="max-sm:hidden" />
                   <span className="min-w-0 truncate text-ink-2">
                     <span className="font-semibold text-ink-1">{localizeDecimals(l.selection)}</span> · {l.home.short || l.home.name} – {l.away.short || l.away.name}
@@ -417,7 +421,7 @@ function LongshotTeaser({ longshot }: { longshot: NonNullable<HomeFile['longshot
   const nowDate = useNow(60_000);
   const now = nowDate.getTime();
   const bet = longshot.best!;
-  const day = fromDayKey(longshot.date);
+  const day = localDayOf(longshot.date, bet.legs.map((l) => l.date));
   const name = relativeDay(day, nowDate);
   const rel = name === 'Hoy' || name === 'Mañana';
   const legs = bet.legs.slice(0, 4);
@@ -448,7 +452,7 @@ function LongshotTeaser({ longshot }: { longshot: NonNullable<HomeFile['longshot
                   <span className="min-w-0 truncate text-ink-2">
                     <span className="font-semibold text-ink-1">{localizeDecimals(l.selection)}</span> · {l.home.short || l.home.name} – {l.away.short || l.away.name}
                   </span>
-                  <LegKickoff leg={l} now={now} day={longshot.date} className="text-2xs" />
+                  <LegKickoff leg={l} now={now} day={dayKey(day)} className="text-2xs" />
                 </span>
               ))}
               {bet.legs.length > legs.length && <span className="block text-2xs text-ink-3">y {plural(bet.legs.length - legs.length, 'pata')} más</span>}
@@ -652,10 +656,14 @@ export default function HomePage() {
   const allToday = useMemo(() => [...(home?.today ?? []), ...(home?.popular ?? [])], [home]);
   const liveScores = useLiveScores(allToday);
   const today = useMemo(() => withLive(home?.today ?? [], liveScores), [home, liveScores]);
-  // «N en vivo»: los «en vivo» envejecidos (saque hace > 3 h sin dato reciente) no cuentan; misma regla que las filas
+  // «N en vivo»: los «en vivo» envejecidos (último dato de hace 15 min o más, sin lectura de ESPN) no cuentan; misma
+  // regla que las filas
   const liveCount = countLive(today, (m) => isStaleLive(m, now, lastDataAt({ live: liveScores[m.id], compId: m.compId, meta, fallback: home?.generatedAt })));
-  // día de los datos frente a hoy (zona del usuario)
-  const days = useMemo(() => homeDays(home?.generatedAt, now, meta?.dataUpdatedAt), [home?.generatedAt, now, meta?.dataUpdatedAt]);
+  // días de home.today / home.tomorrow (días de Madrid) por la fecha de sus partidos en la zona del usuario, frente a hoy
+  const days = useMemo(
+    () => homeDays(home?.generatedAt, now, meta?.dataUpdatedAt, { today: home?.today.map((m) => m.date), tomorrow: home?.tomorrow.map((m) => m.date) }),
+    [home, now, meta?.dataUpdatedAt],
+  );
 
   const dayMatches = day === 'hoy' ? today : home?.tomorrow ?? [];
   const groups = useMemo(() => groupMatchesByCompetition(dayMatches, meta?.competitions), [dayMatches, meta]);

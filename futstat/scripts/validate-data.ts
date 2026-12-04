@@ -684,9 +684,16 @@ const backtestSummary = obj(
     dixonColes: scoreSet,
     market: scoreSet,
     marketMatches: count,
+    modelOnMarket: scoreSet,
     roi: obj({ bets: count, staked: nonNeg, profit: num(), roi: num({ min: -1 }), hitRate: prob, avgOdds: nonNeg }),
     over25: binaryScore,
     btts: binaryScore,
+  },
+  (v, at, c) => {
+    // el modelo frente al mercado solo se compara en los mismos partidos (modelOnMarket): van siempre juntos
+    if (isObj(v.market) && !isObj(v.modelOnMarket)) fail(c, `${at}.modelOnMarket`, 'falta el modelo en los partidos con cuotas (comparación pareada con market)');
+    if (isObj(v.modelOnMarket) && !isObj(v.market)) fail(c, `${at}.modelOnMarket`, 'modelOnMarket sin market');
+    if (isObj(v.market) && !(Number(v.marketMatches) > 0)) fail(c, `${at}.marketMatches`, 'market sin marketMatches');
   },
 );
 

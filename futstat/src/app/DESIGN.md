@@ -353,8 +353,9 @@ cabeceras de micro-métricas.
   `signed`, `signedPct`, `minute`, `time`, `shortDate` ("mar 4 nov"), `longDate`, `dateTime`, `relativeDay`
   ("Hoy/Mañana/Ayer"), `kickoff` ("Hoy · 21:00"), `timeAgo`, `dayKey`, `addDays`, `normalizeText`, `plural`,
   `topOutcome`, `OUTCOME_LETTER/LABEL`, `STATUS_LABEL`, `PICK_LABEL`.
-- **`live.ts`**: `useLiveScores(matches)` → `Record<matchId, LiveScore>` (ESPN cada 60 s, solo partidos de hoy en
-  ventana de juego; desactivado con `VITE_DATA_DIR=mock-data` salvo `VITE_LIVE=1`), `applyLive`, `withLive`.
+- **`live.ts`**: `useLiveScores(matches)` → `Record<matchId, LiveScore>` (ESPN cada 60 s, solo partidos de hoy o en
+  vivo en los datos, en ventana de juego; desactivado con `VITE_DATA_DIR=mock-data` salvo `VITE_LIVE=1`), `applyLive`,
+  `withLive`. Mientras la primera consulta de un «en vivo» está en curso, `staleness.ts` no lo da por envejecido.
 - **`colors.ts`**: ver sección 3. **`competitions.ts`**: `groupCompetitions`, `leagueRegion`, `KIND_LABEL`,
   `byTier`, `groupMatchesByCompetition`. **`hooks.ts`**: `useMediaQuery`, `useElementWidth`, `useHotkey`,
   `useNow`, `useDismiss`, `useReducedMotion`. **`theme.ts`**: `useTheme()`.

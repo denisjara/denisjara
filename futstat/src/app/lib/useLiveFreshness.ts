@@ -15,7 +15,7 @@ type Instant = string | number | Date | null | undefined;
  *  - fallback: generatedAt del archivo que trae el partido, por si meta.json no ha cargado
  */
 export function useLiveFreshness(
-  match: Pick<MatchSummary, 'status' | 'date'> & { compId?: string } | null | undefined,
+  match: (Pick<MatchSummary, 'status' | 'date'> & { id?: string; compId?: string }) | null | undefined,
   live?: { updatedAt?: number } | null,
   fallback?: Instant,
 ): LiveFreshness {

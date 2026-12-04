@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMediaQuery } from '../lib/hooks';
 import { Activity, ArrowRight, BookOpen, CircleAlert, FlaskConical, Gauge, GraduationCap, Layers, ListChecks, Scale, SlidersHorizontal, Sigma, Target, TrendingUp } from 'lucide-react';
-import type { BacktestSummary, ModelFile } from '../../types/data';
+import type { BacktestSummary, ModelFile, ScoreSet } from '../../types/data';
 import { Card, DataTable, Disclaimer, EmptyState, ErrorState, KpiTile, PageHeader, PageSkeleton, Section, SegmentedControl, TabPanel, Tabs, cx, useUrlTab, type Column } from '../components';
 import { useMeta, useModel } from '../lib/data';
 import { deltaClass } from '../lib/colors';
@@ -23,11 +23,35 @@ function errorDelta(x: number, ref: number | undefined, refLabel: string) {
   return { text: `${signedPct(r, 1)} error vs ${refLabel}`, direction: (r < -0.0005 ? 'down' : r > 0.0005 ? 'up' : 'flat') as 'down' | 'up' | 'flat', good: r < 0 };
 }
 
-function verdictVsMarket(bt: BacktestSummary): string | undefined {
-  if (!bt.market || !(bt.market.rps > 0)) return undefined;
-  const s = 1 - bt.model.rps / bt.market.rps;
-  if (Math.abs(s) < 0.005) return 'prácticamente igual que el mercado de cierre';
-  return s > 0 ? `un ${pct(s, 1)} mejor que el mercado de cierre` : `un ${pct(-s, 1)} peor que el mercado de cierre`;
+/**
+ * Modelo y mercado en los MISMOS partidos (los que tienen cuotas de cierre): `bt.model` cubre todos los partidos y
+ * `bt.market` solo esos, así que se comparan con `bt.modelOnMarket`. Sin él (archivos anteriores), undefined.
+ */
+function pairedMarket(bt: BacktestSummary): { model: ScoreSet; market: ScoreSet; n: number } | undefined {
+  return bt.market && bt.modelOnMarket && bt.marketMatches ? { model: bt.modelOnMarket, market: bt.market, n: bt.marketMatches } : undefined;
+}
+
+/**
+ * Pista de una métrica: con mercado, modelo y mercado en los mismos partidos con cuota (la comparación con la base ya va
+ * en la variación de la tarjeta); sin mercado, la base.
+ */
+function marketHint(bt: BacktestSummary, key: keyof ScoreSet, fmt: (x: number) => string): string {
+  const p = pairedMarket(bt);
+  if (p) return `Con cuota: mod. ${fmt(p.model[key])} · merc. ${fmt(p.market[key])}`;
+  return bt.market ? `Mercado ${fmt(bt.market[key])}, solo con cuota` : `Base ${fmt(bt.baseline[key])}`;
+}
+
+function verdictVsMarket(bt: BacktestSummary): { text: string; n: number; model: number; market: number } | undefined {
+  const p = pairedMarket(bt);
+  if (!p || !(p.market.rps > 0)) return undefined;
+  const s = 1 - p.model.rps / p.market.rps;
+  const text =
+    Math.abs(s) < 0.005
+      ? 'prácticamente igual que el mercado de cierre'
+      : s > 0
+        ? `un ${pct(s, 1)} mejor que el mercado de cierre`
+        : `un ${pct(-s, 1)} peor que el mercado de cierre`;
+  return { text, n: p.n, model: p.model.rps, market: p.market.rps };
 }
 
 // ---------------------------------------------------------------------------
@@ -75,28 +99,28 @@ function PerformanceTab({ bt }: { bt: BacktestSummary }) {
             accent
             icon={<Target />}
             delta={{ text: `${signed(accDelta * 100, 1)} pp vs base`, direction: accDelta > 0.0005 ? 'up' : accDelta < -0.0005 ? 'down' : 'flat', good: accDelta > 0 }}
-            hint={`${bt.market ? `Mercado ${pct(bt.market.accuracy, 1)} · base` : 'Base'} ${pct(bt.baseline.accuracy, 1)}`}
+            hint={marketHint(bt, 'accuracy', (x) => pct(x, 1))}
           />
           <KpiTile
             label="RPS"
             value={num(bt.model.rps, 3)}
             icon={<Scale />}
             delta={errorDelta(bt.model.rps, bt.baseline.rps, 'base')}
-            hint={`${bt.market ? `Mercado ${num(bt.market.rps, 3)} · base` : 'Base'} ${num(bt.baseline.rps, 3)}`}
+            hint={marketHint(bt, 'rps', (x) => num(x, 3))}
           />
           <KpiTile
             label="Brier"
             value={num(bt.model.brier, 3)}
             icon={<Sigma />}
             delta={errorDelta(bt.model.brier, bt.baseline.brier, 'base')}
-            hint={`${bt.market ? `Mercado ${num(bt.market.brier, 3)} · base` : 'Base'} ${num(bt.baseline.brier, 3)}`}
+            hint={marketHint(bt, 'brier', (x) => num(x, 3))}
           />
           <KpiTile
             label="Log-loss"
             value={num(bt.model.logLoss, 3)}
             icon={<Gauge />}
             delta={errorDelta(bt.model.logLoss, bt.baseline.logLoss, 'base')}
-            hint={`${bt.market ? `Mercado ${num(bt.market.logLoss, 3)} · base` : 'Base'} ${num(bt.baseline.logLoss, 3)}`}
+            hint={marketHint(bt, 'logLoss', (x) => num(x, 3))}
           />
         </div>
         <p className="max-w-4xl text-[13.5px] leading-relaxed text-ink-2">
@@ -105,8 +129,9 @@ function PerformanceTab({ bt }: { bt: BacktestSummary }) {
           {vsMarket ? (
             <>
               {' '}
-              y queda <strong className="font-semibold text-ink-1">{vsMarket}</strong>
-              {bt.marketMatches ? ` (en los ${int(bt.marketMatches)} partidos con cuotas)` : ''}
+              y, en {vsMarket.n === 1 ? 'el único partido con cuotas' : `los ${int(vsMarket.n)} partidos con cuotas`}, queda{' '}
+              <strong className="font-semibold text-ink-1">{vsMarket.text}</strong> ({vsMarket.n === 1 ? 'en ese partido' : 'en esos partidos'}, RPS del
+              modelo {num(vsMarket.model, 3)} y del mercado {num(vsMarket.market, 3)})
             </>
           ) : null}
           . Batir al mercado de forma sostenida es muy difícil: tómalo como un contraste, no como una promesa.
@@ -270,7 +295,11 @@ function CompetitionsTab({ rows }: { rows: CompRow[] }) {
   if (!valid.length) return <EmptyState icon={<Layers />} title="Sin backtest por competición" description="Todavía no hay suficientes partidos evaluados en ninguna competición." />;
 
   const skillBase = (r: CompRow) => (r.backtest.baseline?.rps > 0 ? 1 - r.backtest.model.rps / r.backtest.baseline.rps : 0);
-  const skillMkt = (r: CompRow) => (r.backtest.market && r.backtest.market.rps > 0 ? 1 - r.backtest.model.rps / r.backtest.market.rps : undefined);
+  // frente al mercado, en los mismos partidos (los que tienen cuotas): el modelo en todos no es comparable
+  const skillMkt = (r: CompRow) => {
+    const p = pairedMarket(r.backtest);
+    return p && p.market.rps > 0 ? 1 - p.model.rps / p.market.rps : undefined;
+  };
   const columns: Column<CompRow>[] = [
     {
       key: 'comp',
@@ -310,7 +339,7 @@ function CompetitionsTab({ rows }: { rows: CompRow[] }) {
     {
       key: 'vsm',
       header: 'vs mercado',
-      title: 'Reducción del RPS frente al mercado (positivo = el modelo es mejor)',
+      title: 'Reducción del RPS frente al mercado en los mismos partidos con cuotas (positivo = el modelo es mejor)',
       numeric: true,
       sortValue: skillMkt,
       cell: (r) => {

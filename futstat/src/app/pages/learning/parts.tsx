@@ -173,7 +173,8 @@ export function StatusHero({ file, now }: { file: LearningFile; now: number }) {
             </h2>
             <SeriesTag kind="en-vivo" />
           </div>
-          <p className="text-[17px] font-medium leading-snug text-ink-1 sm:text-[20px]">{localizeDecimals(h.sentence)}</p>
+          {/* la frase ya sale formateada en español (lib/learning: int/pct/num); localizeDecimals convertiría «1.148» en «1,148» */}
+          <p className="text-[17px] font-medium leading-snug text-ink-1 sm:text-[20px]">{h.sentence}</p>
           {live.trend.length > 0 && (
             <ul className="space-y-1.5" aria-label="Tendencia frente a las 4 semanas anteriores">
               {live.trend.map((t) => (
@@ -327,7 +328,8 @@ const METRIC_NOTE: Record<MainMetric, string> = {
  *  - RPS 1X2 (~0,19–0,23): 0,020 (modelo y mercado suelen diferir en milésimas; una semana con sorpresas sube 0,01–0,02);
  *  - Brier 1X2 (suma de las tres probabilidades, ~0,55–0,62): 0,040;
  *  - Brier de mercados de dos salidas (goles, ambos marcan, córners, tarjetas; ~0,22–0,25): 0,020.
- * `yLimits`: la apertura nunca sale del rango posible de la métrica (porcentajes y errores no bajan de 0).
+ * `yLimits`: el eje nunca sale del rango posible de la métrica, ni por el relleno ni por la apertura (porcentajes entre
+ * 0 y 100 %, errores no negativos): con todos los puntos al 100 % el eje va del 90 % al 100 %.
  */
 const AXIS: Record<MainMetric | 'side', { minSpan: number; yLimits: [number, number] }> = {
   acierto: { minSpan: 0.1, yLimits: [0, 1] },

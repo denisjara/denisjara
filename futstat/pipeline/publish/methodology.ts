@@ -120,7 +120,13 @@ const pp = (x: number) => `${x >= 0 ? '+' : '−'}${d(Math.abs(x * 100), 1)} pp`
 /** Sección «Pronósticos de alta confianza» con las cifras reales del holdout de este build. */
 export function confidenceSection(cf: ConfidenceFile | undefined, bt: BacktestSummary | undefined): ModelFile['sections'][number] {
   const body: string[] = [
-    `Qué es: el pronóstico 1X2 acierta ${bt ? pc(bt.model.accuracy, 1) : 'alrededor del 52 %'} de las veces${bt?.market ? ` (el mercado de cierre, ${pc(bt.market.accuracy, 1)})` : ''}, lo normal en fútbol, y no se puede llevar al 80 % para todos los partidos. Esta sección es otra cosa: entre más de 20 familias de mercados de cada partido (doble oportunidad, empate no apuesta, hándicap +1,5, más/menos goles, goles por equipo, córners y tarjetas) se publican selecciones MUY PROBABLES Y DE CUOTA BAJA. No son una ventaja frente a la casa: casi todo su acierto es estructural, como muestra la línea base de abajo.`,
+    `Qué es: el pronóstico 1X2 acierta ${bt ? pc(bt.model.accuracy, 1) : 'alrededor del 52 %'} de las veces${
+      bt?.market
+        ? bt.modelOnMarket
+          ? ` (en los ${n0(bt.marketMatches ?? 0)} partidos con cuotas de cierre, ${pc(bt.modelOnMarket.accuracy, 1)}, y el mercado en esos mismos, ${pc(bt.market.accuracy, 1)})`
+          : ` (el mercado de cierre, ${pc(bt.market.accuracy, 1)}, solo en los partidos con cuotas)`
+        : ''
+    }, lo normal en fútbol, y no se puede llevar al 80 % para todos los partidos. Esta sección es otra cosa: entre más de 20 familias de mercados de cada partido (doble oportunidad, empate no apuesta, hándicap +1,5, más/menos goles, goles por equipo, córners y tarjetas) se publican selecciones MUY PROBABLES Y DE CUOTA BAJA. No son una ventaja frente a la casa: casi todo su acierto es estructural, como muestra la línea base de abajo.`,
   ];
   const t = cf?.track;
   const h = t?.holdout;
@@ -561,7 +567,7 @@ export function methodologySections(i: MethodologyInput): ModelFile['sections'] 
   });
 
   const btLine = bt
-    ? `Backtest de la temporada actual: ${n0(bt.matches)} partidos; RPS ${d(bt.model.rps, 4)} (Elo ${bt.elo ? d(bt.elo.rps, 4) : '—'}, Dixon-Coles ${bt.dixonColes ? d(bt.dixonColes.rps, 4) : '—'}, frecuencias de la liga ${d(bt.baseline.rps, 4)}${bt.market ? `, mercado ${d(bt.market.rps, 4)} en ${n0(bt.marketMatches ?? 0)} partidos con cuotas` : ''}); acierto ${pc(bt.model.accuracy, 1)}.`
+    ? `Backtest de la temporada actual: ${n0(bt.matches)} partidos; RPS ${d(bt.model.rps, 4)} (Elo ${bt.elo ? d(bt.elo.rps, 4) : '—'}, Dixon-Coles ${bt.dixonColes ? d(bt.dixonColes.rps, 4) : '—'}, frecuencias de la liga ${d(bt.baseline.rps, 4)}${bt.market ? `, mercado ${d(bt.market.rps, 4)} en ${n0(bt.marketMatches ?? 0)} partidos con cuotas${bt.modelOnMarket ? `, donde el modelo da ${d(bt.modelOnMarket.rps, 4)}` : ''}` : ''}); acierto ${pc(bt.model.accuracy, 1)}.`
     : 'Aún no hay suficientes partidos terminados para un backtest.';
   sections.push({
     title: 'Backtest walk-forward y métricas',

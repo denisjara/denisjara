@@ -11,6 +11,7 @@ import {
   combo6Totals,
 } from '../../lib/combo6';
 import { copyText } from '../../lib/clipboard';
+import { localizeDecimals } from '../../lib/picks';
 import { wilson90 } from '../../lib/confidence';
 import { ev as fmtEv, fromDayKey, int, num, odds as fmtOdds, pct, plural, shortDate, time } from '../../lib/format';
 import { COMBO6_CATEGORY_ICON, Card, Combo6LegRow, Meter, ResultMark, ciText, cx } from '../../components';
@@ -446,7 +447,7 @@ function RecentCombos({ items, now }: { items: Combo6Combo[]; now: number }) {
                       {legs.map((l, i) => (
                         <span
                           key={i}
-                          title={`${l.home.short || l.home.name} – ${l.away.short || l.away.name}: ${l.selection}`}
+                          title={`${l.home.short || l.home.name} – ${l.away.short || l.away.name}: ${localizeDecimals(l.selection)}`}
                           aria-hidden="true"
                           className={cx(
                             'inline-flex h-[18px] min-w-[18px] items-center justify-center rounded px-0.5 text-[10px] font-bold leading-none',

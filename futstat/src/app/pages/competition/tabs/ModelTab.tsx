@@ -2,7 +2,7 @@ import { Activity, Check, FlaskConical, Scale, Target, TrendingUp } from 'lucide
 import type { BacktestSummary, CompetitionFile, ScoreSet } from '../../../../types/data';
 import { Card, EmptyState, KpiTile, Section, cx } from '../../../components';
 import { deltaClass } from '../../../lib/colors';
-import { int, num, odds as fmtOdds, pct, shortDate, signed, signedPct } from '../../../lib/format';
+import { int, num, odds as fmtOdds, pct, plural, shortDate, signed, signedPct } from '../../../lib/format';
 import { BarList, CalibrationChart } from '../charts';
 import { Note } from '../shared';
 
@@ -20,6 +20,16 @@ interface SourceRow {
   detail: string;
   s: ScoreSet;
   emphasis?: boolean;
+}
+
+/**
+ * Pista de modelo frente a mercado en los MISMOS partidos (los que tienen cuotas: `bt.modelOnMarket`); `bt.model` cubre
+ * todos. Sin ese dato (archivos anteriores), el mercado se presenta como lo que es: solo los partidos con cuota.
+ */
+function marketHint(bt: BacktestSummary, key: MetricKey, fmt: (x: number) => string): string | undefined {
+  if (!bt.market) return undefined;
+  if (bt.modelOnMarket) return `Con cuota: mod. ${fmt(bt.modelOnMarket[key])} · merc. ${fmt(bt.market[key])}`;
+  return `Mercado ${fmt(bt.market[key])}, solo con cuota`;
 }
 
 function sourcesOf(bt: BacktestSummary): SourceRow[] {
@@ -119,21 +129,21 @@ export function ModelTab({ data }: { data: CompetitionFile }) {
           accent
           icon={<Target />}
           delta={{ text: `${signed(accDelta * 100, 1)} pp vs base`, direction: accDelta > 0.0005 ? 'up' : accDelta < -0.0005 ? 'down' : 'flat', good: accDelta > 0 }}
-          hint={bt.market ? `Mercado ${pct(bt.market.accuracy)}` : undefined}
+          hint={marketHint(bt, 'accuracy', (x) => pct(x))}
         />
         <KpiTile
           label="RPS del modelo"
           value={num(bt.model.rps, 3)}
           icon={<Scale />}
           delta={rpsSkill !== undefined ? { text: `${signedPct(rpsSkill, 1)} vs base`, direction: rpsSkill > 0 ? 'up' : 'down', good: rpsSkill > 0 } : undefined}
-          hint={bt.market ? `Mercado ${num(bt.market.rps, 3)}` : undefined}
+          hint={marketHint(bt, 'rps', (x) => num(x, 3))}
         />
         {bt.roi ? (
           <KpiTile
             label="ROI simulado"
             value={signedPct(bt.roi.roi, 1)}
             icon={<TrendingUp />}
-            hint={`${int(bt.roi.bets)} apuestas · ${signed(bt.roi.profit, 2)} u`}
+            hint={`${plural(bt.roi.bets, 'apuesta')} · ${signed(bt.roi.profit, 2)} u`}
           />
         ) : (
           <KpiTile label="Log-loss" value={num(bt.model.logLoss, 3)} icon={<TrendingUp />} hint={`Base ${num(bt.baseline.logLoss, 3)}`} />
@@ -210,7 +220,7 @@ export function ModelTab({ data }: { data: CompetitionFile }) {
                 </div>
                 <p className={cx('mt-3 text-[12px]', 'text-ink-3')}>
                   {bt.roi.bets < 100
-                    ? `Con solo ${int(bt.roi.bets)} apuestas el ROI tiene mucha varianza: no es una muestra concluyente.`
+                    ? `Con solo ${plural(bt.roi.bets, 'apuesta')} el ROI tiene mucha varianza: no es una muestra concluyente.`
                     : 'El ROI pasado no garantiza resultados futuros.'}
                 </p>
               </Card>

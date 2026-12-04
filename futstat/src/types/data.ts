@@ -998,6 +998,12 @@ export interface BacktestSummary {
   market?: ScoreSet; // only on matches with closing odds
   baseline: ScoreSet; // league base rates
   marketMatches?: number;
+  /**
+   * the model scored on the SAME matches as `market` (the marketMatches with closing odds): the like-for-like comparison.
+   * `model` covers all `matches`, so model vs market only compares paired through this. Present whenever `market` is
+   * (files published before it existed lack it).
+   */
+  modelOnMarket?: ScoreSet;
   calibration: CalibrationBin[];
   /** flat-stake simulation of value picks vs available odds */
   roi?: { bets: number; staked: number; profit: number; roi: number; hitRate: number; avgOdds: number };
@@ -1091,6 +1097,7 @@ export interface HomeFile {
   /** short Spanish highlights for the day */
   highlights: string[];
   /** quick model accuracy headline across competitions */
+  /** backtest summary: `rps` over all `matches`; `marketRps` the closing market only on the matches with odds (not comparable with `rps`) */
   modelHeadline?: { matches: number; accuracy: number; rps: number; marketRps?: number };
   /** best high-confidence picks of the next 72 h (max 8, one per match, chronological) */
   topConfidence?: { match: MatchSummary; pick: ConfidencePick }[];

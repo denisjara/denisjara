@@ -16,7 +16,7 @@ export interface StatusPillProps {
   withDay?: boolean;
   /**
    * Frescura del «en vivo» (lib/staleness), calculada por quien conoce la lectura en vivo y la competición. Si falta,
-   * se calcula con `date`, meta.json y el reloj: un «en vivo» de hace más de 3 h sin dato reciente sale «Sin actualizar».
+   * se calcula con `date`, meta.json y el reloj: un «en vivo» sin un dato de los últimos 15 min sale «Sin actualizar».
    */
   freshness?: LiveFreshness;
 }

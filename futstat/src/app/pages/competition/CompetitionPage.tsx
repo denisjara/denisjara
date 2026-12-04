@@ -115,8 +115,9 @@ export default function CompetitionPage() {
   // Marcadores en vivo (ESPN) sobre los partidos de hoy de la competición
   const candidates = useMemo<MatchSummary[]>(() => (data ? [...data.live, ...data.upcoming] : []), [data]);
   const scores = useLiveScores(candidates);
-  // «En juego» solo con los realmente en vivo: un «en vivo» envejecido (saque hace > 3 h sin dato reciente: versión
-  // portátil sin conexión, web abierta sin recargar) va aparte, «Sin actualizar» (misma regla que las filas, lib/staleness)
+  // «En juego» solo con los realmente en vivo: un «en vivo» envejecido (último dato de hace 15 min o más sin lectura de
+  // ESPN: versión portátil sin conexión, web abierta sin recargar) va aparte, «Sin actualizar» (misma regla que las
+  // filas, lib/staleness)
   const { data: siteMeta } = useMeta();
   const anyLive = candidates.some((m) => m.status === 'live') || Object.values(scores).some((s) => s.status === 'live');
   const now = useClock(anyLive);

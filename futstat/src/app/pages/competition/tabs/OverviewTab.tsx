@@ -32,11 +32,14 @@ export function noUpcomingText(data: CompetitionFile): string {
   return next ? `No hay partidos en los próximos 14 días. Próximo partido: ${next}.` : 'No hay partidos programados en los próximos 14 días.';
 }
 
-/** Descripción de la sección «Sin actualizar» (partidos que los datos dan en vivo pero empezaron hace más de 3 h). */
+/**
+ * Descripción de la sección «Sin actualizar» (partidos que los datos dan en vivo, pero con un último dato de hace 15 min
+ * o más y sin lectura en vivo de ESPN que lo confirme; lib/staleness).
+ */
 export function staleLiveDescription(n: number): string {
   return n === 1
-    ? 'Figuraba en juego en el último dato, pero empezó hace más de 3 horas: su marcador es provisional hasta la próxima actualización.'
-    : 'Figuraban en juego en el último dato, pero empezaron hace más de 3 horas: sus marcadores son provisionales hasta la próxima actualización.';
+    ? 'Figuraba en juego en el último dato, de hace más de 15 minutos, y no hay una lectura en vivo que lo confirme: su marcador es provisional hasta la próxima actualización.'
+    : 'Figuraban en juego en el último dato, de hace más de 15 minutos, y no hay una lectura en vivo que lo confirme: sus marcadores son provisionales hasta la próxima actualización.';
 }
 
 /** Pestaña Resumen: en juego, próximos destacados, claves, mini clasificación, resultados y jugadores en forma. */

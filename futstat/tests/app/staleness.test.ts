@@ -46,7 +46,8 @@ afterAll(() => {
 /** Instantáneas del caso reproducido: datos generados el jue 3 dic a las 22:40 (Madrid), saque de los «en vivo» 21:00. */
 const GEN = '2026-12-03T21:40:47Z';
 const KICK = '2026-12-03T20:00:00Z';
-const REAL_TIME = '2026-12-03T22:26:00Z'; // 46 min después: siguen en ventana de juego
+const FRESH_TIME = '2026-12-03T21:50:00Z'; // 9 min después de los datos: el «en vivo» se cree
+const REAL_TIME = '2026-12-03T22:26:00Z'; // 46 min después (hallazgo): en ventana de juego, pero sin dato reciente
 const NEXT_MORNING = '2026-12-04T09:00:00Z'; // al día siguiente, sin conexión
 
 const live = (date = KICK, extra: Partial<MatchSummary> = {}) => ({ status: 'live' as const, date, ...extra });
@@ -58,11 +59,12 @@ describe('isStaleLive: la única regla del «en vivo» envejecido', () => {
     expect(isStaleLive(live(), kick + STALE_LIVE_AFTER_MS + MIN, GEN)).toBe(true);
   });
 
-  it('dentro de las 3 h desde el saque sigue en vivo (con datos frescos o no)', () => {
-    expect(isStaleLive(live(), REAL_TIME, GEN)).toBe(false);
+  it('con un dato de menos de 15 min sigue en vivo; con uno más viejo no, aunque no hayan pasado 3 h del saque', () => {
+    expect(isStaleLive(live(), FRESH_TIME, GEN)).toBe(false);
+    expect(isStaleLive(live(), REAL_TIME, GEN)).toBe(true); // 22:26 con datos de 21:40 (el hallazgo)
     const kick = Date.parse(KICK);
-    expect(isStaleLive(live(), kick + STALE_LIVE_AFTER_MS, GEN)).toBe(false);
     expect(isStaleLive(live(), kick + 2 * H, kick + 2 * H - MIN)).toBe(false);
+    expect(isStaleLive(live(), kick + 30 * MIN, kick + 10 * MIN)).toBe(true);
   });
 
   it('un dato de los últimos 15 min (o posterior al reloj) confirma el «en vivo» aunque pasen 3 h', () => {
@@ -76,7 +78,8 @@ describe('isStaleLive: la única regla del «en vivo» envejecido', () => {
   it('sin hora de los datos se juzga solo por el saque; sin saque válido no se juzga', () => {
     expect(isStaleLive(live(), NEXT_MORNING, undefined)).toBe(true);
     expect(isStaleLive(live(), NEXT_MORNING, 'no-es-fecha')).toBe(true);
-    expect(isStaleLive(live('no-es-fecha'), NEXT_MORNING, GEN)).toBe(false);
+    expect(isStaleLive(live(), REAL_TIME, undefined)).toBe(false); // 2 h 26 desde el saque
+    expect(isStaleLive(live('no-es-fecha'), NEXT_MORNING, undefined)).toBe(false);
     expect(isStaleLive(live(), Number.NaN, GEN)).toBe(false);
   });
 
@@ -89,7 +92,9 @@ describe('isStaleLive: la única regla del «en vivo» envejecido', () => {
 
   it('countLive descuenta los envejecidos; liveFreshness solo marca partidos en vivo', () => {
     const ms = [live(), live('2026-12-04T08:30:00Z'), { status: 'finished' as const, date: KICK }];
-    expect(countLive(ms, (m) => isStaleLive(m, NEXT_MORNING, GEN))).toBe(1);
+    expect(countLive(ms, (m) => isStaleLive(m, NEXT_MORNING, Date.parse(NEXT_MORNING) - 5 * MIN))).toBe(2);
+    expect(countLive(ms, (m) => isStaleLive(m, NEXT_MORNING, GEN))).toBe(0);
+    expect(countLive(ms, (m) => isStaleLive(m, NEXT_MORNING, undefined))).toBe(1);
     expect(countLive(ms, () => false)).toBe(2);
     expect(liveFreshness({ status: 'finished', date: KICK }, NEXT_MORNING, 1)).toBe(FRESH);
     expect(liveFreshness(live(), NEXT_MORNING, Date.parse(GEN))).toEqual({ stale: true, at: Date.parse(GEN) });
@@ -350,8 +355,8 @@ async function renderHome(now: string, files = fixtures()) {
 }
 
 describe('portada con datos envejecidos', () => {
-  it('a la hora real: fecha de hoy, «2 en vivo», «hoy / mañana» y sin aviso (sin cambios)', async () => {
-    const out = text(await renderHome(REAL_TIME));
+  it('con datos recientes: fecha de hoy, «2 en vivo», «hoy / mañana» y sin aviso (sin cambios)', async () => {
+    const out = text(await renderHome(FRESH_TIME));
     expect(out).toContain('Jueves, 3 de diciembre');
     expect(out).toContain('2 en vivo');
     expect(out).toContain('3 partidos hoy y 1 partido mañana');
@@ -381,14 +386,31 @@ describe('portada con datos envejecidos', () => {
     expect(raw).not.toMatch(/role="radio"[^>]*>(?:(?!<\/button>).)*Mañana/);
   });
 
-  it('mismo día, más de 3 h después del saque: «Sin actualizar» y no cuenta en «N en vivo», sin aviso de día', async () => {
+  it('a la hora real del hallazgo (46 min después de los datos, sin ESPN): ningún «en vivo», sin aviso de día', async () => {
+    const raw = await renderHome(REAL_TIME);
+    const out = text(raw);
+    expect(out).toContain('Jueves, 3 de diciembre');
+    expect(out).not.toMatch(/\d+ en vivo/);
+    expect(raw).not.toContain(PULSE);
+    expect(out).not.toContain("84'");
+    expect(out).toContain('Sin actualizar');
+    expect(out).toContain('Marcador provisional · último dato a las 22:40');
+    expect(out).not.toContain('Datos del');
+    expect(out).toContain('3 partidos hoy y 1 partido mañana');
+  });
+
+  it('mismo día: un dato reciente confirma el «en vivo» (aun con el saque hace más de 3 h); uno viejo, ninguno', async () => {
     const files = fixtures();
-    files.home.generatedAt = '2026-12-03T11:30:00Z';
-    files.meta.generatedAt = files.meta.dataUpdatedAt = '2026-12-03T11:30:00Z';
     files.home.today = [liveMatch({ id: '900001', date: '2026-12-03T11:00:00Z' }), liveMatch({ id: '900002', date: '2026-12-03T15:00:00Z' })];
     files.home.popular = [];
-    const out = text(await renderHome('2026-12-03T16:00:00Z', files));
-    expect(out).toContain('1 en vivo');
+    files.home.generatedAt = files.meta.generatedAt = files.meta.dataUpdatedAt = '2026-12-03T15:55:00Z';
+    let out = text(await renderHome('2026-12-03T16:00:00Z', files));
+    expect(out).toContain('2 en vivo');
+    expect(out).not.toContain('Sin actualizar');
+    invalidateJson();
+    files.home.generatedAt = files.meta.generatedAt = files.meta.dataUpdatedAt = '2026-12-03T11:30:00Z';
+    out = text(await renderHome('2026-12-03T16:00:00Z', files));
+    expect(out).not.toMatch(/\d+ en vivo/);
     expect(out).toContain('Sin actualizar');
     expect(out).not.toContain('Datos del');
     expect(out).toContain('2 partidos hoy y 1 partido mañana');
@@ -415,11 +437,17 @@ describe('página del partido', () => {
     return html(createElement(Routes, null, createElement(Route, { path: '/m/:matchId', element: createElement(MatchPage) })), `/m/${ID}`);
   }
 
-  it('cabecera: en vivo a la hora real; «Sin actualizar» y marcador provisional al día siguiente', async () => {
-    const fresh = await renderMatch(REAL_TIME);
+  it('cabecera: en vivo con datos recientes; «Sin actualizar» y marcador provisional a la hora real y al día siguiente', async () => {
+    const fresh = await renderMatch(FRESH_TIME);
     expect(fresh).toContain(PULSE);
     expect(text(fresh)).toContain("84'");
     expect(text(fresh)).not.toContain('Marcador provisional');
+
+    const real = await renderMatch(REAL_TIME);
+    expect(real).not.toContain(PULSE);
+    expect(text(real)).not.toContain("84'");
+    expect(text(real)).toContain('Marcador provisional · último dato a las 22:40');
+    expect(real).toContain('aria-label="Marcador provisional:');
 
     const stale = await renderMatch(NEXT_MORNING);
     expect(stale).not.toContain(PULSE);

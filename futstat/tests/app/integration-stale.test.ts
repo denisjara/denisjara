@@ -30,7 +30,8 @@ afterAll(() => {
 /** Datos generados el jue 3 dic a las 22:40 (Madrid); los «en vivo» empezaron a las 21:00. */
 const GEN = '2026-12-03T21:40:47Z';
 const KICK = '2026-12-03T20:00:00Z';
-const REAL_TIME = '2026-12-03T22:26:00Z';
+const FRESH_TIME = '2026-12-03T21:50:00Z'; // 9 min después de los datos: el «en vivo» se cree
+const REAL_TIME = '2026-12-03T22:26:00Z'; // 46 min después: sin dato reciente ni lectura de ESPN
 const NEXT_MORNING = '2026-12-04T09:00:00Z';
 
 type AnyComp = (p: Record<string, unknown>) => ReactElement | null;
@@ -137,8 +138,9 @@ describe('pestañas de la competición: «En juego» y «Sin actualizar» por se
   const data = (): CompetitionFile => ({ ...structuredClone(mockComp), generatedAt: GEN });
 
   it('staleLiveDescription concuerda en número', () => {
-    expect(staleLiveDescription(1)).toMatch(/^Figuraba en juego .* empezó hace más de 3 horas: su marcador es provisional/);
-    expect(staleLiveDescription(2)).toMatch(/^Figuraban en juego .* empezaron hace más de 3 horas: sus marcadores son provisionales/);
+    expect(staleLiveDescription(1)).toMatch(/^Figuraba en juego en el último dato, de hace más de 15 minutos, .*: su marcador es provisional/);
+    expect(staleLiveDescription(2)).toMatch(/^Figuraban en juego en el último dato, de hace más de 15 minutos, .*: sus marcadores son provisionales/);
+    expect(staleLiveDescription(2)).not.toContain('3 horas');
   });
 
   it('Resumen: sin envejecidos no hay sección «Sin actualizar»; con ellos, aparte de «En juego»', () => {
@@ -182,25 +184,28 @@ describe('pestañas de la competición: «En juego» y «Sin actualizar» por se
     return d;
   }
 
-  it('página completa a la hora real: los dos en «En juego», sin «Sin actualizar»', async () => {
-    const out = await renderComp(REAL_TIME, compWithLive());
+  it('página completa con datos recientes: los dos en «En juego», sin «Sin actualizar»', async () => {
+    const out = await renderComp(FRESH_TIME, compWithLive());
     expect(out).toContain('id="comp-live"');
     expect(out).not.toContain('id="comp-stale"');
     expect(out.match(new RegExp(PULSE, 'g'))?.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('página completa más de 3 h después del saque: el viejo va a «Sin actualizar», el reciente sigue «En juego»', async () => {
-    // 00:45 en Madrid: el de las 21:00 lleva 3 h 45 min; el de las 22:30, 2 h 15 min
-    const out = await renderComp('2026-12-03T23:45:00Z', compWithLive());
-    expect(out).toContain('id="comp-live"');
+  it('a la hora real, 46 min después de los datos: los dos a «Sin actualizar», aunque ninguno lleve 3 h', async () => {
+    const out = await renderComp(REAL_TIME, compWithLive());
+    expect(out).not.toContain('id="comp-live"');
     expect(out).toContain('id="comp-stale"');
-    const [liveSec, rest] = out.split('id="comp-stale"');
-    expect(text(liveSec)).toContain("12'");
-    expect(text(liveSec)).not.toContain("84'");
-    expect(liveSec).toContain('href="/m/900002"');
-    expect(liveSec).not.toContain('href="/m/900001"');
-    expect(rest).toContain('href="/m/900001"');
-    expect(text(rest)).toContain(staleLiveDescription(1));
+    expect(text(out)).toContain(staleLiveDescription(2));
+    expect(out).not.toContain(PULSE);
+  });
+
+  it('un dato reciente confirma el «en vivo» aunque el saque fuera hace más de 3 h (prórroga)', async () => {
+    // 00:45 en Madrid con datos de las 00:40: el de las 21:00 lleva 3 h 45 min, el de las 22:30, 2 h 15 min
+    const out = await renderComp('2026-12-03T23:45:00Z', compWithLive(), '2026-12-03T23:40:00Z');
+    expect(out).toContain('id="comp-live"');
+    expect(out).not.toContain('id="comp-stale"');
+    expect(text(out)).toContain("12'");
+    expect(text(out)).toContain("84'");
   });
 
   it('a la mañana siguiente: ningún «En juego», los dos «Sin actualizar»', async () => {
@@ -213,7 +218,7 @@ describe('pestañas de la competición: «En juego» y «Sin actualizar» por se
 });
 
 describe('calendario: «N en vivo» sin los envejecidos', () => {
-  it('mismo día, uno empezado hace más de 3 h: «1 en vivo»', async () => {
+  it('mismo día con datos de hace 4 h 30: ninguno cuenta (ni el empezado hace 1 h)', async () => {
     const at = '2026-12-03T11:30:00Z';
     const meta = metaAt(at);
     const home = readMock<HomeFile>('home.json');
@@ -225,18 +230,17 @@ describe('calendario: «N en vivo» sin los envejecidos', () => {
     await fetchJson('meta.json');
     await fetchJson('home.json');
     const out = text(html(createElement(CalendarPage), '/partidos'));
-    expect(out).toContain('1 en vivo');
-    expect(out).not.toContain('2 en vivo');
+    expect(out).not.toMatch(/[12] en vivo/);
     expect(out).toContain('Sin actualizar');
   });
 
-  it('a la hora real los dos cuentan', async () => {
+  it('con datos recientes los dos cuentan', async () => {
     const meta = metaAt(GEN);
     const home = readMock<HomeFile>('home.json');
     home.generatedAt = GEN;
     home.today = [liveMatch({ id: '900001' }), liveMatch({ id: '900002', date: '2026-12-03T21:30:00Z' })];
     home.tomorrow = [];
-    vi.setSystemTime(REAL_TIME);
+    vi.setSystemTime(FRESH_TIME);
     serve({ 'meta.json': meta, 'home.json': home });
     await fetchJson('meta.json');
     await fetchJson('home.json');
