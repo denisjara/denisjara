@@ -149,7 +149,8 @@ function batches(scene: DxfScene): Batch[] {
     }
     tracePart(b.path, p.part);
   }
-  list = [...map.values()];
+  // Los rellenos van debajo: si no, un sombreado sólido taparía las líneas dibujadas antes que él.
+  list = [...map.values()].sort((a, b) => Number(b.fill) - Number(a.fill));
   batchCache.set(scene, list);
   return list;
 }

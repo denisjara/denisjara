@@ -351,6 +351,8 @@ export interface SnapQuery {
   layerHidden?: Uint8Array | null;
   /** Vértices de las mediciones ya dibujadas: también son puntos de enganche. */
   extra?: readonly Pt[];
+  /** Trazos que se ignoran: skipPath[trazo] = 1 (líneas más finas que el mínimo elegido…). */
+  skipPath?: Uint8Array | null;
 }
 
 const MAX_CELL_SPAN = 24;
@@ -359,21 +361,18 @@ const MAX_INTERSECT = 40;
 const scratch: number[] = [];
 
 /**
- * Punto exacto del plano al que debe engancharse el cursor, o null si no hay ninguno dentro del radio.
- * Prioridad: puntos característicos (extremo, vértice propio, intersección, punto medio; gana el más cercano, con una
- * pequeña ventaja para los extremos), después el pie de la perpendicular y por último el punto más cercano de una línea.
+ * Todos los puntos del plano a los que puede engancharse el cursor dentro del radio, del mejor al peor.
+ * Primero los puntos característicos (extremo, vértice propio, intersección, punto medio; gana el más cercano, con una
+ * pequeña ventaja para los extremos), después el pie de la perpendicular y por último el punto más cercano de una
+ * línea. Los que coinciden en el mismo sitio cuentan una sola vez.
  */
-export function snapPoint(data: VectorData | null, p: Pt, q: SnapQuery): SnapHit | null {
+export function snapCandidates(data: VectorData | null, p: Pt, q: SnapQuery): SnapHit[] {
   let radius = q.radius;
-  const top: { hit: SnapHit | null; score: number } = { hit: null, score: Infinity };
+  const found: { hit: SnapHit; score: number }[] = [];
   const consider = (x: number, y: number, kind: SnapKind, seg: number, bias: number) => {
     const d = Math.hypot(x - p.x, y - p.y);
     if (d > radius) return;
-    const score = d - bias * radius;
-    if (score < top.score) {
-      top.score = score;
-      top.hit = { x, y, kind, d, seg };
-    }
+    found.push({ hit: { x, y, kind, d, seg }, score: d - bias * radius });
   };
 
   if (q.extra) for (const e of q.extra) consider(e.x, e.y, 'vertex', -1, 0.2);
@@ -387,10 +386,13 @@ export function snapPoint(data: VectorData | null, p: Pt, q: SnapQuery): SnapHit
     const cand = queryBox(data, p.x - radius, p.y - radius, p.x + radius, p.y + radius, scratch);
     const xy = data.xy;
     const hidden = q.layerHidden;
+    const skip = q.skipPath;
     const close: { s: number; d: number }[] = [];
     for (let k = 0; k < cand.length; k++) {
       const s = cand[k];
-      if (hidden && hidden[data.pathLayer[data.pathOf[s]]]) continue;
+      const path = data.pathOf[s];
+      if (hidden && hidden[data.pathLayer[path]]) continue;
+      if (skip && skip[path]) continue;
       const a = { x: xy[s * 4], y: xy[s * 4 + 1] };
       const b = { x: xy[s * 4 + 2], y: xy[s * 4 + 3] };
       const c = closestOnSegment(p, a, b);
@@ -432,7 +434,22 @@ export function snapPoint(data: VectorData | null, p: Pt, q: SnapQuery): SnapHit
       }
     }
   }
-  return top.hit ?? perp ?? near;
+  found.sort((a, b) => a.score - b.score);
+  const out: SnapHit[] = [];
+  // Un mismo sitio (el extremo compartido por varias líneas, que además es su cruce) cuenta una vez: el mejor.
+  const same = Math.max(radius * 1e-6, 1e-12);
+  for (const f of found) {
+    if (!out.some((o) => Math.abs(o.x - f.hit.x) <= same && Math.abs(o.y - f.hit.y) <= same)) out.push(f.hit);
+    if (out.length >= 24) break;
+  }
+  if (perp && !out.some((o) => Math.abs(o.x - perp!.x) <= same && Math.abs(o.y - perp!.y) <= same)) out.push(perp);
+  if (near && !out.some((o) => Math.abs(o.x - near!.x) <= same && Math.abs(o.y - near!.y) <= same)) out.push(near);
+  return out;
+}
+
+/** Punto exacto del plano al que debe engancharse el cursor (el mejor de `snapCandidates`), o null si no hay ninguno. */
+export function snapPoint(data: VectorData | null, p: Pt, q: SnapQuery): SnapHit | null {
+  return snapCandidates(data, p, q)[0] ?? null;
 }
 
 /** Trazo del plano más cercano al punto (para la herramienta de tomar trazos), dentro del radio. */

@@ -212,6 +212,8 @@ interface PathEnt extends Common {
   fill?: boolean;
   hatch?: number;
   width?: number;
+  /** La forma es una interpolación (spline sin puntos de control): se avisa al usuario. */
+  approx?: boolean;
 }
 
 interface TextEnt extends Common {
@@ -253,6 +255,8 @@ interface Block {
   bx: number;
   by: number;
   ents: Ent[];
+  /** Referencia externa (XREF): ruta del archivo enlazado. Su geometría no está en este DXF. */
+  xref?: string;
 }
 
 const common = (raw: Raw): Common => ({ layer: unescapeUnicode(str(raw, 8, '0')) || '0', aci: has(raw, 62) ? Math.abs(Math.trunc(num(raw, 62, 256))) : 256, rgb: has(raw, 420) ? Math.trunc(num(raw, 420, -1)) : -1, ltype: str(raw, 6, 'BYLAYER') });
@@ -270,6 +274,13 @@ function circlePart(cx: number, cy: number, r: number): Part {
   v.pop();
   return { v, closed: true };
 }
+
+/**
+ * ¿Puede cerrarse la polilínea? Con tres vértices o más, siempre; con dos, solo si alguno de sus tramos es un arco
+ * (un «donut» o un círculo dibujado como polilínea son dos semicírculos): dos tramos rectos de ida y vuelta son
+ * una sola línea.
+ */
+const closable = (v: Vtx[]): boolean => v.length > 2 || (v.length === 2 && v.some((p) => p.b !== undefined && p.b !== 0));
 
 /** Ángulo barrido en sentido antihorario de `from` a `to` (grados), en (0, 2π]. */
 function ccwSweep(fromDeg: number, toDeg: number): number {
@@ -377,7 +388,7 @@ function lwpolyline(raw: Raw): PathEnt | null {
       if (b !== 0 && Number.isFinite(b)) cur.b = b;
     }
   }
-  const closed = (Math.trunc(num(raw, 70)) & 1) === 1 && v.length > 2;
+  const closed = (Math.trunc(num(raw, 70)) & 1) === 1 && closable(v);
   if (!closed && v.length) delete v[v.length - 1].b;
   const width = num(raw, 43);
   return pathEnt(raw, closed ? { v, closed: true } : { v }, 'LWPOLYLINE', ocsMatrix(raw, num(raw, 38)), width > 0 ? { width } : {});
@@ -395,7 +406,7 @@ function polyline(raw: Raw, vertices: Raw[]): PathEnt | null {
     if (b !== 0 && !(flags & 8)) p.b = b;
     v.push(p);
   }
-  const closed = (flags & 1) === 1 && v.length > 2;
+  const closed = (flags & 1) === 1 && closable(v);
   if (!closed && v.length) delete v[v.length - 1].b;
   const width = num(raw, 40) > 0 && num(raw, 40) === num(raw, 41) ? num(raw, 40) : 0;
   // Las polilíneas 3D van en coordenadas del mundo; las 2D, en su OCS.
@@ -426,7 +437,7 @@ function ellipse(raw: Raw): PathEnt | null {
   return pathEnt(raw, full ? { v, closed: true } : { v }, 'ELLIPSE');
 }
 
-function spline(raw: Raw): PathEnt | null {
+function spline(raw: Raw, src = 'SPLINE'): PathEnt | null {
   const knots: number[] = [];
   const pts: [number, number][] = [];
   const fit: [number, number][] = [];
@@ -441,8 +452,58 @@ function spline(raw: Raw): PathEnt | null {
     else if (code === 11) fit.push([val, 0]);
     else if (code === 21 && fit.length) fit[fit.length - 1][1] = val;
   }
-  const v = pts.length >= 2 ? splineVertices(Math.trunc(num(raw, 71, 3)), knots, pts, weights) : fit.map(([x, y]): Vtx => ({ x, y }));
-  return pathEnt(raw, closeIfLoop({ v }), 'SPLINE');
+  if (pts.length < 2 && fit.length >= 2) {
+    // Sin puntos de control (los programas de Autodesk siempre los escriben): se interpola por los puntos de ajuste.
+    const e = pathEnt(raw, closeIfLoop({ v: fitSpline(fit) }), src);
+    if (e && fit.length > 2) e.approx = true;
+    return e;
+  }
+  return pathEnt(raw, closeIfLoop({ v: splineVertices(Math.trunc(num(raw, 71, 3)), knots, pts, weights) }), src);
+}
+
+/**
+ * Curva suave que pasa por los puntos dados: spline cúbica natural con parámetro de longitud de cuerda (curvatura
+ * nula en los extremos), entregada como tramos Bézier. Es una interpolación razonable, no la curva exacta del
+ * programa de origen, que no guardó sus puntos de control.
+ */
+export function fitSpline(points: [number, number][]): Vtx[] {
+  const p = points.filter((q, i) => i === 0 || q[0] !== points[i - 1][0] || q[1] !== points[i - 1][1]);
+  const n = p.length;
+  if (n < 3) return p.map(([x, y]): Vtx => ({ x, y }));
+  const h: number[] = [];
+  for (let i = 0; i < n - 1; i++) h.push(Math.hypot(p[i + 1][0] - p[i][0], p[i + 1][1] - p[i][1]));
+  // Segundas derivadas M de cada coordenada (sistema tridiagonal, M0 = Mn = 0).
+  const solve = (k: 0 | 1): number[] => {
+    const a = new Array<number>(n).fill(0);
+    const b = new Array<number>(n).fill(1);
+    const c = new Array<number>(n).fill(0);
+    const d = new Array<number>(n).fill(0);
+    for (let i = 1; i < n - 1; i++) {
+      a[i] = h[i - 1];
+      b[i] = 2 * (h[i - 1] + h[i]);
+      c[i] = h[i];
+      d[i] = 6 * ((p[i + 1][k] - p[i][k]) / h[i] - (p[i][k] - p[i - 1][k]) / h[i - 1]);
+    }
+    for (let i = 1; i < n; i++) {
+      const w = a[i] / b[i - 1];
+      b[i] -= w * c[i - 1];
+      d[i] -= w * d[i - 1];
+    }
+    const m = new Array<number>(n).fill(0);
+    for (let i = n - 1; i >= 0; i--) m[i] = (d[i] - c[i] * (i < n - 1 ? m[i + 1] : 0)) / b[i];
+    return m;
+  };
+  const mx = solve(0);
+  const my = solve(1);
+  const out: Vtx[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    // Derivadas en los extremos del tramo → puntos de control Bézier (forma de Hermite).
+    const d0 = (k: 0 | 1, m: number[]): number => (p[i + 1][k] - p[i][k]) / h[i] - (h[i] * (2 * m[i] + m[i + 1])) / 6;
+    const d1 = (k: 0 | 1, m: number[]): number => (p[i + 1][k] - p[i][k]) / h[i] + (h[i] * (m[i] + 2 * m[i + 1])) / 6;
+    out.push({ x: p[i][0], y: p[i][1], c: [p[i][0] + (d0(0, mx) * h[i]) / 3, p[i][1] + (d0(1, my) * h[i]) / 3, p[i + 1][0] - (d1(0, mx) * h[i]) / 3, p[i + 1][1] - (d1(1, my) * h[i]) / 3] });
+  }
+  out.push({ x: p[n - 1][0], y: p[n - 1][1] });
+  return out;
 }
 
 function solid(raw: Raw, type: string): PathEnt | null {
@@ -457,6 +518,25 @@ function solid(raw: Raw, type: string): PathEnt | null {
   if (ring.length > 2 && ring[0].x === ring[ring.length - 1].x && ring[0].y === ring[ring.length - 1].y) ring.pop();
   if (ring.length < 3) return null;
   return pathEnt(raw, { v: ring, closed: true }, type, type === '3DFACE' ? IDENTITY : ocsMatrix(raw, num(raw, 30)), { fill: true });
+}
+
+const samePoint = (a: Vtx, b: Vtx): boolean => Math.abs(a.x - b.x) <= 1e-9 * Math.max(1, Math.abs(b.x)) && Math.abs(a.y - b.y) <= 1e-9 * Math.max(1, Math.abs(b.y));
+
+/** El mismo recorrido en sentido contrario (la forma de cada tramo va en su vértice de salida). */
+function reversedRun(seg: Vtx[]): Vtx[] {
+  const n = seg.length;
+  const out: Vtx[] = [];
+  for (let j = 0; j < n; j++) {
+    const src = seg[n - 1 - j];
+    const q: Vtx = { x: src.x, y: src.y };
+    if (j < n - 1) {
+      const prev = seg[n - 2 - j];
+      if (prev.c) q.c = [prev.c[2], prev.c[3], prev.c[0], prev.c[1]];
+      else if (prev.b !== undefined) q.b = -prev.b;
+    }
+    out.push(q);
+  }
+  return out;
 }
 
 let hatchCounter = 0;
@@ -500,11 +580,23 @@ function hatch(raw: Raw): PathEnt[] {
       // Contorno de aristas encadenadas
       const edges = Math.trunc(eat(93));
       const v: Vtx[] = [];
+      /** Vértices de la primera arista: si la segunda no continúa su final sino su principio, se le da la vuelta. */
+      let firstEdge = 0;
       const add = (seg: Vtx[]): void => {
         if (seg.length < 2) return;
+        // Las aristas van en el orden del contorno, pero alguna puede venir recorrida al revés.
+        if (v.length && !samePoint(v[v.length - 1], seg[0])) {
+          if (samePoint(v[v.length - 1], seg[seg.length - 1])) seg = reversedRun(seg);
+          else if (v.length === firstEdge && (samePoint(v[0], seg[0]) || samePoint(v[0], seg[seg.length - 1]))) {
+            if (!samePoint(v[0], seg[0])) seg = reversedRun(seg);
+            const r = reversedRun(v);
+            v.length = 0;
+            for (const q of r) v.push(q);
+          }
+        }
         const last = v[v.length - 1];
         const first = seg[0];
-        if (last && Math.abs(last.x - first.x) <= 1e-9 * Math.max(1, Math.abs(first.x)) && Math.abs(last.y - first.y) <= 1e-9 * Math.max(1, Math.abs(first.y))) {
+        if (last && samePoint(last, first)) {
           if (first.b !== undefined) last.b = first.b;
           if (first.c) last.c = first.c;
           for (let k = 1; k < seg.length; k++) v.push(seg[k]);
@@ -515,6 +607,7 @@ function hatch(raw: Raw): PathEnt[] {
           }
           for (const q of seg) v.push(q);
         }
+        if (firstEdge === 0) firstEdge = v.length;
       };
       for (let e = 0; e < edges && c[i] === 72; e++) {
         const type = Math.trunc(f(i++));
@@ -640,13 +733,200 @@ function insertEnt(raw: Raw, attribs: TextEnt[]): InsertEnt | null {
   return { k: 'insert', ...common(raw), name, m, cols: Math.max(1, Math.trunc(num(raw, 70, 1))), rows: Math.max(1, Math.trunc(num(raw, 71, 1))), dx: num(raw, 44), dy: num(raw, 45), frame, attribs };
 }
 
+/** Estilos de multilínea: indicadores de MLINESTYLE (remates y juntas) por nombre en mayúsculas. */
+type MlineStyles = ReadonlyMap<string, number>;
+
+/**
+ * Multilínea (muros dibujados con MLINE): cada elemento es una línea paralela al eje. El archivo guarda, por vértice,
+ * la dirección de la junta y a qué distancia sobre ella pasa cada elemento, y los cortes que tenga (MLEDIT).
+ */
+function mline(raw: Raw, styles: MlineStyles): PathEnt[] {
+  interface MV {
+    x: number;
+    y: number;
+    mx: number;
+    my: number;
+    el: number[][];
+  }
+  const verts: MV[] = [];
+  let cur: MV | null = null;
+  let params: number[] | null = null;
+  for (let i = 0; i < raw.c.length; i++) {
+    const code = raw.c[i];
+    const val = parseFloat(raw.v[i]);
+    if (code === 11) {
+      cur = { x: val, y: 0, mx: 0, my: 0, el: [] };
+      verts.push(cur);
+      params = null;
+    } else if (!cur) continue;
+    else if (code === 21) cur.y = val;
+    else if (code === 13) cur.mx = val;
+    else if (code === 23) cur.my = val;
+    else if (code === 74) {
+      params = [];
+      cur.el.push(params);
+    } else if (code === 75) params = null;
+    else if (code === 41 && params) params.push(val);
+  }
+  const n = verts.length;
+  const out: PathEnt[] = [];
+  if (n < 2) return out;
+  const flags = Math.trunc(num(raw, 71));
+  const closed = (flags & 2) !== 0 && n > 2;
+  const count = Math.min(...verts.map((v) => v.el.length));
+  const push = (part: Part): void => {
+    const e = pathEnt(raw, part, 'MLINE');
+    if (e) out.push(e);
+  };
+  const at = (v: MV, e: number): Vtx => ({ x: v.x + v.mx * (v.el[e][0] ?? 0), y: v.y + v.my * (v.el[e][0] ?? 0) });
+  const segs = closed ? n : n - 1;
+  for (let e = 0; e < count; e++) {
+    const pts = verts.map((v) => at(v, e));
+    if (!verts.some((v, k) => k < segs && v.el[e].length > 2)) {
+      push(closed ? { v: pts, closed: true } : { v: pts });
+      continue;
+    }
+    // Elemento con cortes: tramos sueltos entre cada inicio y su final.
+    for (let k = 0; k < segs; k++) {
+      const a = pts[k];
+      const b = pts[(k + 1) % n];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (!(len > 0)) continue;
+      const ux = (b.x - a.x) / len;
+      const uy = (b.y - a.y) / len;
+      const list = verts[k].el[e].slice(1);
+      if (!list.length) list.push(0);
+      for (let i = 0; i < list.length; i += 2) {
+        const from = Math.max(0, list[i]);
+        const to = i + 1 < list.length ? Math.min(len, list[i + 1]) : len;
+        if (to > from + 1e-12) push({ v: [{ x: a.x + ux * from, y: a.y + uy * from }, { x: a.x + ux * to, y: a.y + uy * to }] });
+      }
+    }
+  }
+  // Remates y juntas del estilo: unen los dos elementos exteriores.
+  const style = styles.get(str(raw, 2).toUpperCase()) ?? 0;
+  if (count >= 2) {
+    const outer = (v: MV): [Vtx, Vtx] => {
+      let lo = 0;
+      let hi = 0;
+      for (let e = 1; e < count; e++) {
+        if ((v.el[e][0] ?? 0) < (v.el[lo][0] ?? 0)) lo = e;
+        if ((v.el[e][0] ?? 0) > (v.el[hi][0] ?? 0)) hi = e;
+      }
+      return [at(v, lo), at(v, hi)];
+    };
+    const cap = (v: MV, toward: MV, line: boolean, round: boolean): void => {
+      const [a, b] = outer(v);
+      if (line) push({ v: [a, b] });
+      if (round) {
+        // Semicírculo hacia fuera (en sentido contrario al tramo que sale de este extremo).
+        const side = (b.y - a.y) * (v.x - toward.x) - (b.x - a.x) * (v.y - toward.y);
+        push({ v: [{ x: a.x, y: a.y, b: side >= 0 ? 1 : -1 }, b] });
+      }
+    };
+    if (!closed) {
+      if (!(flags & 4)) cap(verts[0], verts[1], (style & 16) !== 0, (style & 64) !== 0);
+      if (!(flags & 8)) cap(verts[n - 1], verts[n - 2], (style & 256) !== 0, (style & 1024) !== 0);
+    }
+    if (style & 2) for (let k = closed ? 0 : 1; k < (closed ? n : n - 1); k++) push({ v: outer(verts[k]) });
+  }
+  return out;
+}
+
+/**
+ * Directriz múltiple (MULTILEADER): sus líneas (cada una acaba en el punto de enlace y sigue por el tramo de
+ * apoyo hasta el texto) y su texto. Las directrices curvas se dibujan con tramos rectos entre sus puntos.
+ */
+function mleader(raw: Raw): Ent[] {
+  const out: Ent[] = [];
+  let ctx = false;
+  let leader: { x: number; y: number; dx: number; dy: number; len: number; dogleg: boolean; lines: Vtx[][] } | null = null;
+  let line: Vtx[] | null = null;
+  let text: string | null = null;
+  let tx = NaN;
+  let ty = NaN;
+  let th = 0;
+  let trot = 0;
+  let hasText = true;
+  let state290 = 0;
+  for (let i = 0; i < raw.c.length; i++) {
+    const code = raw.c[i];
+    const sv = raw.v[i];
+    const val = parseFloat(sv);
+    if (code === 300 && sv.trim().startsWith('CONTEXT_DATA')) ctx = true;
+    else if (!ctx) continue;
+    else if (code === 301) break;
+    else if (code === 302 && sv.trim().startsWith('LEADER')) {
+      leader = { x: NaN, y: NaN, dx: 1, dy: 0, len: 0, dogleg: false, lines: [] };
+      state290 = 0;
+    } else if (code === 304 && sv.trim().startsWith('LEADER_LINE')) line = [];
+    else if (code === 305) {
+      if (leader && line && line.length) leader.lines.push(line);
+      line = null;
+    } else if (code === 303) {
+      if (leader) {
+        for (const l of leader.lines) {
+          const v = l.slice();
+          if (Number.isFinite(leader.x + leader.y)) {
+            v.push({ x: leader.x, y: leader.y });
+            if (leader.dogleg && leader.len > 0) v.push({ x: leader.x + leader.dx * leader.len, y: leader.y + leader.dy * leader.len });
+          }
+          const e = pathEnt(raw, { v }, 'MULTILEADER');
+          if (e) out.push(e);
+        }
+      }
+      leader = null;
+    } else if (line) {
+      if (code === 10) line.push({ x: val, y: 0 });
+      else if (code === 20 && line.length) line[line.length - 1].y = val;
+    } else if (leader) {
+      if (code === 10) leader.x = val;
+      else if (code === 20) leader.y = val;
+      else if (code === 11) leader.dx = val;
+      else if (code === 21) leader.dy = val;
+      else if (code === 40) leader.len = val;
+      else if (code === 291) leader.dogleg = Math.trunc(val) !== 0;
+    } else if (code === 304 && text === null) text = sv;
+    else if (code === 12) tx = val;
+    else if (code === 22) ty = val;
+    else if (code === 41 && th === 0) th = val;
+    else if (code === 42 && trot === 0) trot = val;
+    else if (code === 290 && state290++ === 0) hasText = Math.trunc(val) !== 0;
+  }
+  if (hasText && text !== null && Number.isFinite(tx + ty) && th > 0) {
+    const clean = cleanMText(text);
+    if (clean) out.push({ k: 'text', ...common(raw), x: tx, y: ty, h: th, rot: trot, text: clean, halign: 'left', valign: 'top', wf: 1, src: 'MULTILEADER' });
+  }
+  return out;
+}
+
+/** Los pares de una subclase de la entidad (entre su marcador 100 y el siguiente). */
+function subclass(raw: Raw, name: string): Raw {
+  const from = raw.c.findIndex((c, i) => c === 100 && raw.v[i].trim() === name);
+  if (from < 0) return raw;
+  let to = raw.c.indexOf(100, from + 1);
+  if (to < 0) to = raw.c.length;
+  // Se conservan los datos comunes (capa, color…), que van antes de las subclases propias.
+  const head = raw.c.findIndex((c, i) => c === 100 && raw.v[i].trim() !== 'AcDbEntity');
+  const keep = head < 0 ? 0 : head;
+  return { type: raw.type, c: [...raw.c.slice(0, keep), ...raw.c.slice(from + 1, to)], v: [...raw.v.slice(0, keep), ...raw.v.slice(from + 1, to)] };
+}
+
 /** Tipos que no dibujan nada o que se tratan junto a otro: no generan aviso. */
 const SILENT = new Set(['POINT', 'VIEWPORT', 'ATTDEF', 'SEQEND', 'VERTEX', 'ATTRIB', 'OLEFRAME', 'XLINE', 'RAY', 'LIGHT', 'SUN', 'CAMERA', 'SECTION', 'ACDBPLACEHOLDER']);
 
 /** Interpreta una entidad en bruto. Devuelve [] si no dibuja nada y null si su tipo no se admite. */
-function interpret(raw: Raw): Ent[] | null {
+function interpret(raw: Raw, mlineStyles: MlineStyles): Ent[] | null {
   const one = (e: Ent | null): Ent[] => (e ? [e] : []);
   switch (raw.type) {
+    case 'MLINE':
+      return mline(raw, mlineStyles);
+    case 'MULTILEADER':
+    case 'MLEADER':
+      return mleader(raw);
+    case 'HELIX':
+      // Una hélice guarda su curva como spline; sus datos propios (eje, radio, vueltas) van en otra subclase.
+      return one(spline(subclass(raw, 'AcDbSpline'), 'HELIX'));
     case 'LINE':
       return one(pathEnt(raw, { v: [{ x: num(raw, 10), y: num(raw, 20) }, { x: num(raw, 11), y: num(raw, 21) }] }, 'LINE'));
     case 'LWPOLYLINE':
@@ -705,12 +985,31 @@ interface LayerInfo extends DxfLayer {
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
+/** Indicadores de cada MLINESTYLE (sección OBJECTS). */
+function readMlineStyles(text: string): Map<string, number> {
+  const styles = new Map<string, number>();
+  const m = /(^|\n)\s*0\s*\r?\n\s*SECTION\s*\r?\n\s*2\s*\r?\n\s*OBJECTS\s*\r?\n/.exec(text);
+  if (!m) return styles;
+  const r = new Reader(text);
+  r.pos = m.index + m[0].length;
+  r.next();
+  while (!(r.code === 0 && (r.value.trim() === 'ENDSEC' || r.value.trim() === 'EOF'))) {
+    if (r.code === 0 && r.value.trim() === 'MLINESTYLE') {
+      const raw = readRaw(r, 'MLINESTYLE');
+      const name = str(raw, 2).toUpperCase();
+      if (name) styles.set(name, Math.trunc(num(raw, 70)));
+    } else if (!r.next()) break;
+  }
+  return styles;
+}
+
 export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: ParseDxfOptions = {}): Promise<DxfDrawing> {
   const text = decode(input);
   if (!/(^|\n)\s*0\s*\r?\n\s*SECTION\b/.test(text.slice(0, 200_000)) || text.indexOf('ENTITIES') < 0) {
     throw new Error('El archivo no parece un DXF: no tiene la sección de entidades. Expórtalo de nuevo desde AutoCAD como DXF ASCII.');
   }
   const r = new Reader(text);
+  const mlineStyles = /(^|\n)\s*0\s*\r?\nMLINE\s*\r?\n/.test(text) ? readMlineStyles(text) : new Map<string, number>();
   const layers: LayerInfo[] = [];
   const layerIndex = new Map<string, number>();
   const addLayer = (name: string, color = '#ffffff', off = false, frozen = false, ltype = 'CONTINUOUS'): number => {
@@ -765,7 +1064,7 @@ export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: P
         ents = e ? [e] : [];
       } else {
         try {
-          ents = interpret(raw);
+          ents = interpret(raw, mlineStyles);
         } catch {
           ents = [];
         }
@@ -820,6 +1119,7 @@ export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: P
           const head = readRaw(r, 'BLOCK');
           const name = unescapeUnicode(str(head, 2));
           const block: Block = { name, bx: num(head, 10), by: num(head, 20), ents: [] };
+          if (Math.trunc(num(head, 70)) & (4 | 8)) block.xref = str(head, 1) || name;
           await readEntities('ENDBLK', block.ents, false);
           if (r.code === 0 && r.value.trim() === 'ENDBLK') readRaw(r, 'ENDBLK');
           // Los bloques de las presentaciones (espacio papel) no forman parte del dibujo.
@@ -839,6 +1139,8 @@ export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: P
   const inserts: DxfInsert[] = [];
   const bbox: BBox = emptyBBox();
   const missing = new Map<string, number>();
+  const xrefs = new Map<string, string>();
+  let approximated = 0;
   let truncated = false;
 
   interface Ctx {
@@ -892,6 +1194,7 @@ export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: P
         const part = m === IDENTITY ? e.part : transformPart(e.part, m);
         if (!finite(part)) continue;
         const path: DxfPath = { part, layer, color, src: e.src };
+        if (e.approx) approximated++;
         if (e.fill) path.fill = true;
         if (e.hatch !== undefined) {
           const key = `${ctx.inst}:${e.hatch}`;
@@ -916,6 +1219,10 @@ export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: P
         const named = !e.anonymous && !e.name.startsWith('*');
         if (!block) {
           if (named) missing.set(e.name, (missing.get(e.name) ?? 0) + 1);
+          continue;
+        }
+        if (block.xref && block.ents.length === 0) {
+          xrefs.set(e.name, block.xref);
           continue;
         }
         if (ctx.depth >= MAX_DEPTH || stack.includes(key)) continue;
@@ -960,6 +1267,8 @@ export async function parseDxf(input: string | Uint8Array | ArrayBuffer, opts: P
   const warnings: string[] = [];
   for (const [type, n] of unsupported) warnings.push(`${n} ${n === 1 ? 'entidad' : 'entidades'} ${type} no ${n === 1 ? 'se muestra' : 'se muestran'} (tipo no admitido).`);
   for (const [name, n] of missing) warnings.push(`El bloque «${name}» no está definido en el archivo (${n} ${n === 1 ? 'inserción' : 'inserciones'}).`);
+  for (const [name, path] of xrefs) warnings.push(`La referencia externa «${name}»${path && path !== name ? ` (${path.split(/[\\/]/).pop()})` : ''} no va dentro de este archivo: enlázala en AutoCAD (REFX → Enlazar) y vuelve a exportar el DXF.`);
+  if (approximated) warnings.push(`${approximated} ${approximated === 1 ? 'curva está definida' : 'curvas están definidas'} solo por sus puntos de paso: se ${approximated === 1 ? 'ha' : 'han'} interpolado y su longitud es aproximada.`);
   if (truncated) warnings.push(`El dibujo es demasiado grande: solo se leyeron los primeros ${MAX_PATHS.toLocaleString('es')} trazos.`);
 
   const drawing: DxfDrawing = { layers: layers.map(({ name, color, off, frozen }) => ({ name, color, off, frozen })), paths, texts, inserts, bbox, warnings, stats: { entities, byType } };

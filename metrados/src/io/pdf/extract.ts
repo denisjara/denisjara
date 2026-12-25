@@ -72,6 +72,14 @@ export interface PageVector {
   imageCoverage: number;
   /** true si la página es esencialmente una imagen: no hay líneas a las que engancharse. */
   raster: boolean;
+  /**
+   * Paso de la rejilla en la que el archivo guarda sus coordenadas, en unidades de lámina (puntos); 0 si no se
+   * aprecia ninguna. Un PDF impreso desde CAD a 600 ppp solo puede situar un vértice cada 0,12 pt: esa es la
+   * resolución real de cualquier medida que se lea de él.
+   */
+  grid: number;
+  /** Trazos que el propio PDF recorta por completo (no se ven): no se leen. */
+  clipped: number;
 }
 
 interface GState {
@@ -79,6 +87,58 @@ interface GState {
   stroke: string;
   fill: string;
   lw: number;
+  /** Caja del recorte vigente en unidades de lámina (null: sin recorte). */
+  clip: BBox | null;
+}
+
+/** Caja en unidades de lámina de una caja [minX, minY, maxX, maxY] dada en el espacio del usuario. */
+function boxThrough(m: Mat, b: ArrayLike<number>): BBox | null {
+  if (!b || b.length < 4 || !Number.isFinite(b[0] + b[1] + b[2] + b[3]) || b[0] > b[2] || b[1] > b[3]) return null;
+  const out: BBox = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const [x, y] of [
+    [b[0], b[1]],
+    [b[2], b[1]],
+    [b[2], b[3]],
+    [b[0], b[3]],
+  ]) {
+    const p = matApply(m, x, y);
+    if (p.x < out.minX) out.minX = p.x;
+    if (p.x > out.maxX) out.maxX = p.x;
+    if (p.y < out.minY) out.minY = p.y;
+    if (p.y > out.maxY) out.maxY = p.y;
+  }
+  return out;
+}
+
+const intersect = (a: BBox | null, b: BBox): BBox => (a ? { minX: Math.max(a.minX, b.minX), minY: Math.max(a.minY, b.minY), maxX: Math.min(a.maxX, b.maxX), maxY: Math.min(a.maxY, b.maxY) } : b);
+
+/** Margen (en puntos) con el que un trazo se considera fuera del recorte: nunca se descarta nada que lo roce. */
+const CLIP_SLACK = 0.5;
+
+/**
+ * Paso de la rejilla de coordenadas de la página (ver PageVector.grid): el más grueso de los habituales en el que
+ * caen casi todos los vértices. Se compara la posición de cada vértice respecto del primero, porque el origen de la
+ * rejilla no tiene por qué coincidir con la esquina de la lámina.
+ */
+export function detectGrid(coords: ArrayLike<number>): number {
+  const n = coords.length >> 1;
+  if (n < 24) return 0;
+  const stride = Math.max(1, Math.floor(n / 4000));
+  const x0 = coords[0];
+  const y0 = coords[1];
+  // De más grueso a más fino: 72/ppp puntos, y después las rejillas decimales (2 y 3 decimales de punto).
+  for (const step of [1, 72 / 96, 72 / 100, 72 / 144, 72 / 150, 72 / 200, 72 / 300, 72 / 360, 72 / 400, 72 / 600, 72 / 720, 72 / 1200, 72 / 2400, 0.01, 72 / 4800, 72 / 9600, 0.001]) {
+    let on = 0;
+    let total = 0;
+    for (let i = 0; i < n; i += stride) {
+      const dx = (coords[2 * i] - x0) / step;
+      const dy = (coords[2 * i + 1] - y0) / step;
+      total++;
+      if (Math.abs(dx - Math.round(dx)) < 0.04 && Math.abs(dy - Math.round(dy)) < 0.04) on++;
+    }
+    if (on >= total * 0.92) return step;
+  }
+  return 0;
 }
 
 const DRAW_MOVE = 0;
@@ -128,11 +188,15 @@ export async function extractPdfPage(page: PdfPageLike, lib: PdfLib, optionalCon
   const fillOps = new Set([OPS.fill, OPS.eoFill, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
   const imageOps = new Set([OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject, OPS.paintImageXObjectRepeat, OPS.paintImageMaskXObjectRepeat]);
 
-  let st: GState = { ctm: base, stroke: '#000000', fill: '#000000', lw: 1 };
+  let st: GState = { ctm: base, stroke: '#000000', fill: '#000000', lw: 1, clip: null };
   const stack: GState[] = [];
   const marked: number[] = [];
   let layer = 0;
   let imageArea = 0;
+  let pendingClip = false;
+  let clipped = 0;
+  /** Vértices tal como vienen en el archivo (sin los puntos de control), para detectar su rejilla. */
+  const sample: number[] = [];
 
   const emit = (v: Vtx[], closed: boolean, fillOnly: boolean, style: number) => {
     if (v.length < 2) return;
@@ -142,11 +206,15 @@ export async function extractPdfPage(page: PdfPageLike, lib: PdfLib, optionalCon
       const z = v[v.length - 1];
       if (z.c === undefined && Math.abs(a.x - z.x) < 1e-9 && Math.abs(a.y - z.y) < 1e-9) v.pop();
     }
-    const part: Part = closed && v.length > 2 ? { v, closed: true } : { v };
+    // Con dos vértices solo cierra si algún tramo es curvo (un círculo hecho con dos arcos); dos rectas de ida y
+    // vuelta son una sola línea.
+    const closes = closed && (v.length > 2 || (v.length === 2 && v.some((p) => p.c !== undefined)));
+    const part: Part = closes ? { v, closed: true } : { v };
     const id = builder.addPart(part, layer, style, fillOnly);
     if (id >= 0) {
       if (style < styles.length) styles[style].paths++;
       if (layer > 0) layers[layer - 1].paths++;
+      if (sample.length < 60000) for (const p of v) sample.push(p.x, p.y);
     }
   };
 
@@ -154,8 +222,10 @@ export async function extractPdfPage(page: PdfPageLike, lib: PdfLib, optionalCon
     const m = st.ctm;
     const color = stroke ? st.stroke : st.fill;
     if (color === 'none') return;
-    const style = styleOf(stroke, fill, color, st.lw * Math.sqrt(Math.abs(matDet(m))));
     const fillOnly = fill && !stroke;
+    // Un relleno blanco sin contorno es una máscara (el fondo de un rótulo, el papel): no se ve y no es geometría.
+    if (fillOnly && color === '#ffffff') return;
+    const style = styleOf(stroke, fill, color, st.lw * Math.sqrt(Math.abs(matDet(m))));
     let v: Vtx[] = [];
     let closed = false;
     let startX = 0;
@@ -213,6 +283,11 @@ export async function extractPdfPage(page: PdfPageLike, lib: PdfLib, optionalCon
         stack.push(st);
         st = { ...st };
         if (args && Array.isArray(args[0]) && args[0].length === 6) st.ctm = matMul(st.ctm, args[0] as unknown as Mat);
+        // Un formulario dibuja solo dentro de su caja (BBox).
+        if (args && args[1] && (args[1] as ArrayLike<number>).length === 4) {
+          const box = boxThrough(st.ctm, args[1] as ArrayLike<number>);
+          if (box) st.clip = intersect(st.clip, box);
+        }
         break;
       case OPS.restore:
       case OPS.endGroup:
@@ -258,14 +333,31 @@ export async function extractPdfPage(page: PdfPageLike, lib: PdfLib, optionalCon
       case OPS.endMarkedContent:
         if (marked.length) layer = marked.pop()!;
         break;
+      case OPS.clip:
+      case OPS.eoClip:
+        pendingClip = true;
+        break;
       case OPS.constructPath: {
         if (!args) break;
         const op = args[0] as number;
         const data = (args[1] as unknown[] | null)?.[0] as ArrayLike<number> | null | undefined;
-        if (!data || data.length < 3) break;
-        const stroke = strokeOps.has(op);
-        const fill = fillOps.has(op);
-        if (stroke || fill) addPath(data, stroke, fill);
+        // Caja del trazo en la lámina (pdf.js la entrega en el espacio del usuario).
+        const box = args[2] ? boxThrough(st.ctm, args[2] as ArrayLike<number>) : null;
+        if (data && data.length >= 3) {
+          const stroke = strokeOps.has(op);
+          const fill = fillOps.has(op);
+          if (stroke || fill) {
+            const c = st.clip;
+            const outside = c !== null && box !== null && (box.maxX < c.minX - CLIP_SLACK || box.minX > c.maxX + CLIP_SLACK || box.maxY < c.minY - CLIP_SLACK || box.minY > c.maxY + CLIP_SLACK);
+            if (outside) clipped++;
+            else addPath(data, stroke, fill);
+          }
+        }
+        // «W»: este mismo trazo pasa a recortar todo lo que venga después (dentro del mismo q…Q).
+        if (pendingClip) {
+          pendingClip = false;
+          if (box) st.clip = intersect(st.clip, box);
+        }
         break;
       }
       default:
@@ -276,7 +368,7 @@ export async function extractPdfPage(page: PdfPageLike, lib: PdfLib, optionalCon
   const texts = await extractTexts(page, base);
   const vector = builder.finish(bounds);
   const imageCoverage = Math.min(1, imageArea / pageArea);
-  return { vector, styles, layers, texts, imageCoverage, raster: imageCoverage > 0.5 && vector.count < 200 };
+  return { vector, styles, layers, texts, imageCoverage, raster: imageCoverage > 0.5 && vector.count < 200, grid: detectGrid(sample), clipped };
 }
 
 async function extractTexts(page: PdfPageLike, base: Mat): Promise<PlanText[]> {

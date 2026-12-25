@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { distToSegment, flattenPart, partArea, partLength, type Part, type Pt } from '../src/core/geometry';
 import { ALL_SNAPS, snapPoint } from '../src/core/vector';
-import { cleanMText, parseDxf, splineVertices } from '../src/io/dxf/parser';
+import { cleanMText, fitSpline, parseDxf, splineVertices } from '../src/io/dxf/parser';
 import { buildDxfScene } from '../src/io/dxf/scene';
 import { buildSampleDxf, SAMPLE_COUNTS, SAMPLE_ROOMS } from '../src/io/sample';
 
@@ -320,15 +320,15 @@ describe('sistemas de coordenadas, colores y capas', () => {
         ['LINE', 8, '0', 67, 1, 10, 0, 20, 0, 11, 9, 21, 9],
         ['LINE', 8, '0', 60, 1, 10, 0, 20, 0, 11, 9, 21, 9],
         ['LINE', 8, '0', 10, 0, 20, 0, 11, 1, 21, 0],
-        ['MLEADER', 8, '0', 10, 0, 20, 0],
-        ['MLEADER', 8, '0', 10, 0, 20, 0],
+        ['WIPEOUT', 8, '0', 10, 0, 20, 0],
+        ['WIPEOUT', 8, '0', 10, 0, 20, 0],
         ['VIEWPORT', 8, '0', 10, 0, 20, 0],
         ['POINT', 8, '0', 10, 0, 20, 0],
         ['LINE', 8, '0', 10, 'x', 20, 0, 11, 1, 21, 0],
       ]),
     );
     expect(d.paths).toHaveLength(2);
-    expect(d.warnings).toEqual(['2 entidades MLEADER no se muestran (tipo no admitido).']);
+    expect(d.warnings).toEqual(['2 entidades WIPEOUT no se muestran (tipo no admitido).']);
     expect(d.stats.entities).toBe(6);
   });
 });
@@ -397,6 +397,145 @@ describe('sombreados y textos', () => {
     close(d.texts[3].height, 0.2);
     close(d.texts[3].rotation, Math.PI / 2);
     expect(d.layers[d.texts[3].layer].name).toBe('TEXTOS');
+  });
+});
+
+describe('entidades de planos reales (casos tomados de archivos escritos por AutoCAD)', () => {
+  it('«donut» y círculo como polilínea: cerrada con solo dos vértices en arco, no pierde la mitad', async () => {
+    const d = await parseDxf(
+      dxf([
+        // DONUT de AutoCAD: dos vértices con bulge 1 (dos semicírculos), cerrada, con grosor
+        ['LWPOLYLINE', 8, '0', 90, 2, 70, 1, 43, 0.5, 10, 4, 20, 5, 42, 1, 10, 6, 20, 5, 42, 1],
+        // la misma, en polilínea antigua
+        ['POLYLINE', 8, '0', 66, 1, 70, 1],
+        ['VERTEX', 8, '0', 10, 4, 20, 5, 42, 1],
+        ['VERTEX', 8, '0', 10, 6, 20, 5, 42, 1],
+        ['SEQEND'],
+        // dos vértices rectos y "cerrada": es una sola línea, no se dobla
+        ['LWPOLYLINE', 8, '0', 90, 2, 70, 1, 10, 0, 20, 0, 10, 3, 20, 0],
+      ]),
+    );
+    expect(d.paths).toHaveLength(3);
+    for (const p of d.paths.slice(0, 2)) {
+      expect(p.part.closed).toBe(true);
+      close(partLength(p.part), 2 * Math.PI);
+      close(partArea(p.part), Math.PI);
+    }
+    expect(d.paths[2].part.closed).toBeUndefined();
+    expect(partLength(d.paths[2].part)).toBe(3);
+  });
+
+  it('MLINE (muros con multilínea): cada elemento a su distancia, con cortes, remates y juntas del estilo', async () => {
+    // Entidad real de AutoCAD 2017: 4 vértices, 2 elementos (el eje superior y otro a −1), sin cerrar.
+    const body: Pairs = [8, 'MUROS', 2, 'STANDARD', 40, 1, 70, 0, 71, 1, 72, 4, 73, 2, 10, 7.5, 20, 17.5];
+    const vtx = (x: number, y: number, mx: number, my: number, second: number, extra: number[] = []): Pairs => [11, x, 21, y, 13, mx, 23, my, 74, 2, 41, 0, 41, 0, 75, 0, 74, 2 + extra.length, 41, second, 41, 0, ...extra.flatMap((e) => [41, e]), 75, 0];
+    const real: Pairs = ['MLINE', ...body, ...vtx(7.5, 17.5, 0, 1, -1), ...vtx(20, 17.5, 0.9238795325112867, 0.3826834323650897, -2.613125929752752), ...vtx(15, 12.5, 0.3826834323650898, -0.9238795325112867, -1.082392200292394), ...vtx(7.5, 12.5, 0, -1, -1)];
+    const d = await parseDxf(dxf([real]));
+    expect(d.paths.map((p) => p.src)).toEqual(['MLINE', 'MLINE']);
+    expect(d.paths[0].part.v.map((q) => [q.x, q.y])).toEqual([
+      [7.5, 17.5],
+      [20, 17.5],
+      [15, 12.5],
+      [7.5, 12.5],
+    ]);
+    // el segundo elemento queda paralelo, a 1 unidad: sus vértices van sobre la junta de cada esquina
+    const inner = d.paths[1].part.v;
+    close(inner[0].y, 16.5);
+    close(inner[3].y, 13.5);
+    close(distToPart(inner[1], { v: [{ x: 7.5, y: 16.5 }, { x: 100, y: 16.5 }] }), 0, 1e-9);
+    close(partLength(d.paths[0].part), 12.5 + Math.hypot(5, 5) + 7.5);
+    expect(d.layers[d.paths[0].layer].name).toBe('MUROS');
+    expect(d.warnings).toEqual([]);
+
+    // Con un corte en el segundo elemento (de 2 a 5 a lo largo del primer tramo) y un estilo con remates de línea.
+    const cut: Pairs = ['MLINE', 8, '0', 2, 'MURO', 71, 1, 10, 0, 20, 0, ...vtx(0, 0, 0, 1, -1, [2, 5]), ...vtx(10, 0, 0, 1, -1)];
+    const text = dxf([cut]).replace('0\nEOF', lines([0, 'SECTION', 2, 'OBJECTS', 0, 'MLINESTYLE', 2, 'MURO', 70, 16 | 256, 0, 'ENDSEC', 0, 'EOF']));
+    const c = await parseDxf(text);
+    // eje entero + dos trozos del elemento cortado + dos remates
+    expect(c.paths.map((p) => +partLength(p.part).toFixed(6))).toEqual([10, 2, 5, 1, 1]);
+    expect(c.paths[2].part.v.map((q) => [q.x, q.y])).toEqual([
+      [5, -1],
+      [10, -1],
+    ]);
+  });
+
+  it('MULTILEADER: líneas hasta el punto de enlace con su tramo de apoyo, y el texto', async () => {
+    const d = await parseDxf(
+      dxf([
+        ['MULTILEADER', 8, 'TEXTOS', 300, 'CONTEXT_DATA{', 40, 1, 10, 10, 20, 5, 41, 0.25, 140, 0.18, 290, 1, 304, '\\fArial;P-1\\Ptarrajeo', 12, 11, 22, 5.2, 42, 0, 302, 'LEADER{', 290, 1, 291, 1, 10, 10, 20, 5, 11, 1, 21, 0, 90, 0, 40, 0.5, 304, 'LEADER_LINE{', 10, 2, 20, 1, 10, 6, 20, 5, 91, 0, 305, '}', 303, '}', 301, '}', 10, 99, 20, 99],
+      ]),
+    );
+    expect(d.paths).toHaveLength(1);
+    expect(d.paths[0].part.v.map((q) => [q.x, q.y])).toEqual([
+      [2, 1],
+      [6, 5],
+      [10, 5],
+      [10.5, 5],
+    ]);
+    expect(d.texts.map((t) => [t.text, t.x, t.y, t.height, t.src])).toEqual([['P-1\ntarrajeo', 11, 5.2, 0.25, 'MULTILEADER']]);
+    expect(d.warnings).toEqual([]);
+  });
+
+  it('HELIX: se lee su spline; sus datos propios (eje, radio, vueltas) no se confunden con puntos de control', async () => {
+    const pts = [
+      [0, 0],
+      [1, 2],
+      [3, 2],
+      [4, 0],
+    ];
+    const sp: Pairs = [70, 8, 71, 3, 72, 8, 73, 4, 40, 0, 40, 0, 40, 0, 40, 0, 40, 1, 40, 1, 40, 1, 40, 1, ...pts.flatMap(([x, y]) => [10, x, 20, y, 30, 0])];
+    const d = await parseDxf(dxf([['SPLINE', 8, '0', 100, 'AcDbEntity', 100, 'AcDbSpline', ...sp], ['HELIX', 8, 'ESCALERA', 100, 'AcDbEntity', 100, 'AcDbSpline', ...sp, 100, 'AcDbHelix', 90, 29, 91, 63, 10, 50, 20, 50, 30, 0, 11, 51, 21, 50, 31, 0, 12, 0, 22, 0, 32, 1, 40, 1.5, 41, 3, 42, 1, 290, 1, 280, 1]]));
+    expect(d.paths.map((p) => p.src)).toEqual(['SPLINE', 'HELIX']);
+    close(partLength(d.paths[1].part), partLength(d.paths[0].part));
+    expect(d.paths[1].part.v).toEqual(d.paths[0].part.v);
+    expect(d.layers[d.paths[1].layer].name).toBe('ESCALERA');
+    expect(d.warnings).toEqual([]);
+  });
+
+  it('spline definida solo por puntos de ajuste: curva interpolada que pasa por ellos, con aviso', async () => {
+    const fit = [
+      [0, 0],
+      [3, 2],
+      [6, -1],
+      [9, 1],
+    ];
+    const d = await parseDxf(dxf([['SPLINE', 8, '0', 70, 8, 71, 3, 74, 4, ...fit.flatMap(([x, y]) => [11, x, 21, y, 31, 0])]]));
+    expect(d.paths).toHaveLength(1);
+    const v = d.paths[0].part.v;
+    expect(v.map((q) => [q.x, q.y])).toEqual(fit);
+    expect(v.slice(0, 3).every((q) => q.c)).toBe(true);
+    // más larga que la poligonal por los puntos, pero poco: es una curva suave, no un rodeo
+    const chord = Math.hypot(3, 2) + Math.hypot(3, 3) + Math.hypot(3, 2);
+    const L = partLength(d.paths[0].part);
+    expect(L).toBeGreaterThan(chord);
+    expect(L).toBeLessThan(chord * 1.1);
+    expect(d.warnings).toEqual(['1 curva está definida solo por sus puntos de paso: se ha interpolado y su longitud es aproximada.']);
+    // con tres puntos alineados la interpolación es la propia recta
+    const straight = fitSpline([
+      [0, 0],
+      [1, 1],
+      [3, 3],
+    ]);
+    close(partLength({ v: straight }), Math.hypot(3, 3));
+  });
+
+  it('HATCH con una arista recorrida al revés: el contorno se encadena igual', async () => {
+    // Media luna: semicírculo superior (antihorario, de (2,0) a (−2,0)) y la cuerda escrita también de (2,0) a (−2,0).
+    const d = await parseDxf(dxf([['HATCH', 8, '0', 10, 0, 20, 0, 30, 0, 2, 'SOLID', 70, 1, 71, 0, 91, 1, 92, 1, 93, 2, 72, 2, 10, 0, 20, 0, 40, 2, 50, 0, 51, 180, 73, 1, 72, 1, 10, 2, 20, 0, 11, -2, 21, 0, 97, 0, 75, 0, 76, 1, 98, 0]]));
+    expect(d.paths).toHaveLength(1);
+    close(partLength(d.paths[0].part), 2 * Math.PI + 4);
+    close(partArea(d.paths[0].part), 2 * Math.PI);
+    // y cuando es la primera arista la que viene al revés
+    const e = await parseDxf(dxf([['HATCH', 8, '0', 10, 0, 20, 0, 30, 0, 2, 'SOLID', 70, 1, 71, 0, 91, 1, 92, 1, 93, 3, 72, 1, 10, 4, 20, 0, 11, 0, 21, 0, 72, 1, 10, 4, 20, 0, 11, 4, 21, 3, 72, 1, 10, 4, 20, 3, 11, 0, 21, 0, 97, 0, 75, 0, 76, 1, 98, 0]]));
+    close(partLength(e.paths[0].part), 12);
+    close(partArea(e.paths[0].part), 6);
+  });
+
+  it('referencia externa (XREF): avisa de que su dibujo no va en el archivo', async () => {
+    const text = dxf([['INSERT', 8, '0', 2, 'BASE_ARQ', 10, 0, 20, 0], ['LINE', 8, '0', 10, 0, 20, 0, 11, 1, 21, 0]], { blocks: [{ name: 'BASE_ARQ', ents: [] }] }).replace(lines([2, 'BASE_ARQ', 70, 0]), lines([2, 'BASE_ARQ', 70, 4, 1, 'C:\\obra\\planos\\arquitectura.dwg']));
+    const d = await parseDxf(text);
+    expect(d.paths).toHaveLength(1);
+    expect(d.warnings).toEqual(['La referencia externa «BASE_ARQ» (arquitectura.dwg) no va dentro de este archivo: enlázala en AutoCAD (REFX → Enlazar) y vuelve a exportar el DXF.']);
   });
 });
 

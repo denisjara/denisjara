@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { partArea, partLength } from '../src/core/geometry';
+import { bezierLength, partArea, partLength } from '../src/core/geometry';
 import { ALL_SNAPS, nearestPath, partOfPath, snapPoint } from '../src/core/vector';
 import { detectScales } from '../src/core/units';
-import { extractPdfPage, type PdfLib, type PdfPageLike } from '../src/io/pdf/extract';
+import { detectGrid, extractPdfPage, type PdfLib, type PdfPageLike } from '../src/io/pdf/extract';
 import { buildPdf, PdfCanvas } from '../src/io/minipdf';
 
 const lib = pdfjs as unknown as PdfLib;
@@ -122,6 +122,67 @@ describe('lectura vectorial de PDF', () => {
     near(pv.texts[0].y, 20, 1e-6);
     near(pv.texts[0].h, 10, 1e-6);
     expect(detectScales(pv.texts.map((t) => t.str))).toEqual([50]);
+  });
+
+  it('círculo dibujado con dos arcos (dos vértices): no pierde la mitad al cerrarse', async () => {
+    // Dos semicírculos de Bézier entre (200,300) y (400,300): curva de ida, curva de vuelta y cierre.
+    const k = 133.3333;
+    const c = new PdfCanvas().moveTo(200, 300).curveTo(200, 300 + k, 400, 300 + k, 400, 300).curveTo(400, 300 - k, 200, 300 - k, 200, 300).closePath().stroke();
+    const pv = await extractFirst(buildPdf([{ width: 600, height: 600, content: c.toString() }]));
+    expect(pv.vector.pathCount).toBe(1);
+    const ring = partOfPath(pv.vector, 0);
+    expect(ring.closed).toBe(true);
+    expect(ring.v).toHaveLength(2);
+    const half = bezierLength(200, 300, 200, 300 + k, 400, 300 + k, 400, 300);
+    // (pdf.js guarda las coordenadas en coma flotante de 32 bits: de ahí la tolerancia)
+    near(partLength(ring), 2 * half, 1e-3);
+    // el área es la de las dos mitades (cada una, 2/3·cuerda·flecha·… ≈ la de un semicírculo)
+    near(partArea(ring) / (Math.PI * 100 * 100), 1, 0.03);
+    // dos rectas de ida y vuelta, en cambio, son una sola línea
+    const flat = await extractFirst(buildPdf([{ width: 600, height: 600, content: new PdfCanvas().moveTo(10, 10).lineTo(110, 10).lineTo(10, 10).closePath().stroke().toString() }]));
+    expect(partOfPath(flat.vector, 0).closed).toBeUndefined();
+    expect(partLength(partOfPath(flat.vector, 0))).toBe(100);
+  });
+
+  it('las máscaras blancas (fondos de rótulos) no son geometría: no se leen ni enganchan', async () => {
+    const c = new PdfCanvas().line(0, 100, 300, 100).fillColor(1, 1, 1).rect(100, 90, 80, 20).fill().fillColor(0.75, 0.75, 0.75).rect(10, 200, 50, 50).fill();
+    const pv = await extractFirst(buildPdf([{ width: 300, height: 300, content: c.toString() }]));
+    expect(pv.vector.pathCount).toBe(2);
+    expect(pv.styles.map((s) => s.color)).toEqual(['#000000', '#bfbfbf']);
+    // la esquina de la máscara (100, 90) → (100, 210) en la lámina: no hay nada a lo que engancharse salvo la línea
+    expect(snapPoint(pv.vector, { x: 100.5, y: 209 }, { modes: { ...ALL_SNAPS, nearest: false, perpendicular: false }, radius: 3 })).toBeNull();
+  });
+
+  it('lo que el PDF recorta por completo no se lee; lo que asoma, entero; tras Q vuelve a leerse todo', async () => {
+    const c = new PdfCanvas()
+      .save()
+      .rect(100, 100, 200, 200)
+      .raw('W n')
+      .line(120, 150, 280, 150) // dentro
+      .line(50, 250, 350, 250) // cruza el recorte: se conserva entero
+      .line(10, 20, 90, 20) // fuera: no se ve
+      .circle(450, 450, 20)
+      .stroke() // fuera
+      .restore()
+      .line(10, 40, 90, 40); // ya sin recorte
+    const pv = await extractFirst(buildPdf([{ width: 500, height: 500, content: c.toString() }]));
+    expect(pv.clipped).toBe(2);
+    expect(pv.vector.pathCount).toBe(3);
+    expect([0, 1, 2].map((i) => partLength(partOfPath(pv.vector, i)))).toEqual([160, 300, 80]);
+  });
+
+  it('detecta la rejilla de coordenadas del archivo (PDF de CAD a 600 ppp) y no inventa una donde no la hay', async () => {
+    const k = 72 / 600;
+    const c = new PdfCanvas().save().transform(k, 0, 0, k, 0, 0);
+    for (let i = 0; i < 40; i++) c.line(137 + i * 211, 53 + i * 97, 1900 + i * 13, 3001 - i * 31);
+    c.restore();
+    // altura de página no múltiplo de 0,12: el origen de la rejilla no coincide con la esquina de la lámina
+    const pv = await extractFirst(buildPdf([{ width: 1000, height: 841.89, content: c.toString() }]));
+    near(pv.grid, 0.12, 1e-12);
+    expect(detectGrid(Float64Array.from({ length: 400 }, (_, i) => Math.sin(i * 12.9898) * 437.5453))).toBe(0);
+    const free = new PdfCanvas();
+    for (let i = 0; i < 40; i++) free.line(10.1234 + i * 7.3219, 20.5678 + i * 3.1417, 300.4321 + i * 1.2345, 500.8765 - i * 2.7183);
+    expect((await extractFirst(buildPdf([{ width: 600, height: 600, content: free.toString() }]))).grid).toBeLessThanOrEqual(0.001);
   });
 
   it('enganche: extremo, punto medio, intersección y perpendicular exactos', async () => {
