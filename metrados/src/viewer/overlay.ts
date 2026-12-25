@@ -111,13 +111,14 @@ export interface OverlayScene {
   unitName: string;
   colors: OverlayColors;
   draft: DraftView | null;
-  snap: { x: number; y: number; kind: SnapKind } | null;
+  /** Punto de enganche bajo el cursor; `count` > 1: hay más candidatos en ese sitio (Tab pasa al siguiente). */
+  snap: { x: number; y: number; kind: SnapKind; index?: number; count?: number } | null;
   /** Vértice activo de la medición seleccionada (resaltado). */
   activeVertex: { id: string; part: number; index: number } | null;
   /** Trazo del plano bajo el cursor (herramienta de tomar trazos). */
   pick: Path2D | null;
-  /** Recinto detectado bajo el cursor (área automática). */
-  region: Pt[] | null;
+  /** Recinto detectado bajo el cursor (área automática): contorno, islas que se restan y su medida. */
+  region: { outer: Pt[]; holes: Pt[][]; label: string[] } | null;
   /** Texto que se está tecleando (longitud exacta del tramo). */
   typed: string | null;
   cursorScreen: Pt | null;
@@ -140,23 +141,33 @@ function screenTransform(ctx: CanvasRenderingContext2D, s: OverlayScene): void {
   ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
 }
 
-/** Etiqueta con fondo: devuelve su caja para evitar solapes. */
-function tag(ctx: CanvasRenderingContext2D, s: OverlayScene, lines: string[], x: number, y: number, border: string, align: 'center' | 'left' = 'center'): void {
+interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const LINE_H = 15;
+
+/** Caja que ocuparía una etiqueta (dentro de la pantalla), sin dibujarla. */
+function tagBox(ctx: CanvasRenderingContext2D, s: OverlayScene, lines: string[], x: number, y: number, align: 'center' | 'left' = 'center'): Box {
   ctx.font = FONT;
   let w = 0;
   for (const l of lines) w = Math.max(w, ctx.measureText(l).width);
-  const padX = 6;
-  const lineH = 15;
-  const bw = w + padX * 2;
-  const bh = lines.length * lineH + 5;
-  let bx = align === 'center' ? x - bw / 2 : x;
-  let by = y - bh / 2;
-  bx = Math.max(4, Math.min(s.cssW - bw - 4, bx));
-  by = Math.max(4, Math.min(s.cssH - bh - 4, by));
+  const bw = w + 12;
+  const bh = lines.length * LINE_H + 5;
+  const bx = Math.max(4, Math.min(s.cssW - bw - 4, align === 'center' ? x - bw / 2 : x));
+  const by = Math.max(4, Math.min(s.cssH - bh - 4, y - bh / 2));
+  return { x: bx, y: by, w: bw, h: bh };
+}
+
+function drawTag(ctx: CanvasRenderingContext2D, s: OverlayScene, lines: string[], b: Box, border: string): void {
+  ctx.font = FONT;
   ctx.fillStyle = s.colors.panel;
   ctx.globalAlpha = 0.94;
   ctx.beginPath();
-  ctx.roundRect(bx, by, bw, bh, 4);
+  ctx.roundRect(b.x, b.y, b.w, b.h, 4);
   ctx.fill();
   ctx.globalAlpha = 1;
   ctx.strokeStyle = border;
@@ -165,8 +176,15 @@ function tag(ctx: CanvasRenderingContext2D, s: OverlayScene, lines: string[], x:
   ctx.fillStyle = s.colors.ink;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  lines.forEach((l, i) => ctx.fillText(l, bx + padX, by + 3 + lineH * i + lineH / 2));
+  lines.forEach((l, i) => ctx.fillText(l, b.x + 6, b.y + 3 + LINE_H * i + LINE_H / 2));
 }
+
+/** Etiqueta con fondo. */
+function tag(ctx: CanvasRenderingContext2D, s: OverlayScene, lines: string[], x: number, y: number, border: string, align: 'center' | 'left' = 'center'): void {
+  drawTag(ctx, s, lines, tagBox(ctx, s, lines, x, y, align), border);
+}
+
+const overlaps = (a: Box, b: Box): boolean => a.x < b.x + b.w + 2 && b.x < a.x + a.w + 2 && a.y < b.y + b.h + 2 && b.y < a.y + a.h + 2;
 
 function onScreen(s: OverlayScene, b: BBox): boolean {
   const v = s.view;
@@ -306,7 +324,8 @@ function drawSnap(ctx: CanvasRenderingContext2D, s: OverlayScene): void {
   ctx.stroke();
   const names: Record<SnapKind, string> = { endpoint: 'Extremo', vertex: 'Vértice', midpoint: 'Punto medio', intersection: 'Intersección', perpendicular: 'Perpendicular', nearest: 'Sobre la línea' };
   ctx.font = '600 11px "Sofia Sans", system-ui, sans-serif';
-  const label = names[snap.kind];
+  // Con varios puntos en el mismo sitio (una columna pegada a la esquina del muro), Tab pasa de uno a otro.
+  const label = snap.count && snap.count > 1 ? `${names[snap.kind]} · ${(snap.index ?? 0) + 1}/${snap.count} Tab` : names[snap.kind];
   const w = ctx.measureText(label).width + 8;
   const lx = Math.min(s.cssW - w - 4, x + 12);
   const ly = Math.max(4, y - 26);
@@ -396,13 +415,15 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayScene): voi
     }
   }
 
-  if (s.region && s.region.length >= 3) {
+  if (s.region && s.region.outer.length >= 3) {
     sheetTransform(ctx, s);
     ctx.beginPath();
-    s.region.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-    ctx.closePath();
+    for (const ring of [s.region.outer, ...s.region.holes]) {
+      ring.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.closePath();
+    }
     ctx.fillStyle = hexAlpha('#ff8a00', 0.22);
-    ctx.fill();
+    ctx.fill('evenodd');
     ctx.strokeStyle = '#ff8a00';
     ctx.lineWidth = 2 / s.view.zoom;
     ctx.stroke();
@@ -419,8 +440,10 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayScene): voi
     ctx.stroke(s.pick);
   }
 
-  // Rótulos
+  // Rótulos. Los que se pisarían no se dibujan: primero los de lo seleccionado o señalado y después los de las
+  // mediciones más grandes en pantalla (al acercar aparecen los demás).
   screenTransform(ctx, s);
+  const labels: { lines: string[]; x: number; y: number; color: string; top: boolean; size: number }[] = [];
   for (const m of s.measurements) {
     if (m.sheetId !== s.sheet.id || m.kind === 'manual') continue;
     const selected = s.selection.has(m.id);
@@ -433,10 +456,20 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayScene): voi
     const partida = s.partidas.get(m.partidaId);
     const color = m.deduct ? s.colors.danger : (partida?.color ?? s.colors.accent);
     const text = `${m.deduct ? '− ' : ''}${measureText(m, scaleOf(m), s.decimals, s.unitName)}`;
-    const lines = (selected || hovered) && m.label ? [m.label, text] : [text];
     const off = m.kind === 'count' ? 20 : 0;
-    tag(ctx, s, lines, toScreenX(s.view, g.label.x) + off, toScreenY(s.view, g.label.y) - off, color);
+    labels.push({ lines: (selected || hovered) && m.label ? [m.label, text] : [text], x: toScreenX(s.view, g.label.x) + off, y: toScreenY(s.view, g.label.y) - off, color, top: selected || hovered, size: sizePx });
   }
+  labels.sort((a, b) => Number(b.top) - Number(a.top) || b.size - a.size);
+  const placed: Box[] = [];
+  const shown: { lines: string[]; box: Box; color: string }[] = [];
+  for (const l of labels) {
+    const box = tagBox(ctx, s, l.lines, l.x, l.y);
+    if (!l.top && placed.some((p) => overlaps(p, box))) continue;
+    placed.push(box);
+    shown.push({ lines: l.lines, box, color: l.color });
+  }
+  // Se pintan al revés para que lo seleccionado quede encima.
+  for (let i = shown.length - 1; i >= 0; i--) drawTag(ctx, s, shown[i].lines, shown[i].box, shown[i].color);
 
   for (const m of s.measurements) {
     if (m.sheetId === s.sheet.id && s.selection.has(m.id)) drawHandles(ctx, s, m, m.deduct ? s.colors.danger : (s.partidas.get(m.partidaId)?.color ?? s.colors.accent));
@@ -458,6 +491,11 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayScene): voi
 
   if (s.draft) drawDraft(ctx, s, s.draft);
   drawSnap(ctx, s);
+
+  if (s.region && s.cursorScreen) {
+    screenTransform(ctx, s);
+    tag(ctx, s, s.region.label, s.cursorScreen.x + 18, s.cursorScreen.y + 30, '#ff8a00', 'left');
+  }
 
   if (s.typed !== null && s.cursorScreen) {
     screenTransform(ctx, s);

@@ -15,7 +15,7 @@ import { dist, emptyBBox, partBBox, type BBox, type Part, type Pt, type Vtx } fr
 import { rawQuantities } from '../core/metrado';
 import type { Measurement, Partida, Sheet } from '../core/model';
 import { formatNumber, parseNumber } from '../core/units';
-import { nearestPath, partOfPath, PATH_CLOSED, queryBox, snapPoint, type SnapHit } from '../core/vector';
+import { nearestPath, partOfPath, PATH_CLOSED, queryBox, snapCandidates, type SnapHit } from '../core/vector';
 import { tracePart } from '../io/dxf/scene';
 import { drawOverlay, hitDistance, type DraftView, type OverlayColors } from './overlay';
 import { fitView, PlanLayer, toSheet, toScreenX, toScreenY, type BoardColors, type View } from './plan-layer';
@@ -61,19 +61,29 @@ interface Handle {
   insert?: Pt;
 }
 
+interface Region {
+  outer: Pt[];
+  holes: Pt[][];
+  /** Área (ya sin las islas, si se restan) y perímetro exterior, en unidades de lámina. */
+  area: number;
+  perimeter: number;
+}
+
 type Draft = { kind: 'line' | 'area'; pts: Pt[] } | { kind: 'rect'; a: Pt } | { kind: 'ruler'; pts: Pt[]; done: boolean } | { kind: 'calibrate'; a: Pt } | { kind: 'count'; id: string };
 
 const HINTS: Record<ToolId, string> = {
   select: 'Clic: seleccionar · arrastra un vértice para ajustarlo · Supr: borrar · arrastrar: mover el plano',
-  line: 'Clic: añadir punto · Intro o doble clic: terminar · C: cerrar · Retroceso: deshacer punto · Mayús: ortogonal',
-  area: 'Clic: añadir vértice · Intro o doble clic: cerrar el área · Retroceso: deshacer punto · Mayús: ortogonal',
+  line: 'Clic: añadir punto · Intro o doble clic: terminar · C: cerrar · Retroceso: deshacer punto · Mayús: ortogonal · Tab: otro punto de enganche',
+  area: 'Clic: añadir vértice · Intro o doble clic: cerrar el área · Retroceso: deshacer punto · Mayús: ortogonal · Tab: otro punto de enganche',
   rect: 'Clic en una esquina y clic en la opuesta',
   count: 'Clic sobre cada elemento · Intro: terminar el grupo · Retroceso: quitar el último',
   ruler: 'Clic en dos o más puntos para medir sin guardar · Esc: limpiar',
   pick: 'Pasa el cursor sobre una línea del plano y haz clic para medirla tal como está dibujada · Mayús+clic: sumar a la medición',
-  region: 'Mueve el cursor dentro de un recinto cerrado: se resalta. Clic para medirlo',
+  region: 'Mueve el cursor dentro de un recinto cerrado: se resalta con su área. Comprueba que es el ambiente y haz clic para medirlo',
   calibrate: 'Clic en los dos extremos de una cota conocida',
 };
+
+const regionTipShown = new Set<string>();
 
 /** Botones, pestañas y enlaces con el foco: Intro y Espacio son suyos (los activan), no atajos del visor. */
 function isControl(target: EventTarget | null): boolean {
@@ -122,8 +132,15 @@ export class ViewerController {
   private activeVertex: { id: string; part: number; index: number } | null = null;
   private pick: { path: number; shape: Path2D } | null = null;
   private preview: Path2D | null = null;
-  private region: { outer: Pt[]; holes: Pt[][] } | null = null;
+  private region: Region | null = null;
+  /** Por qué no hay recinto bajo el cursor (para explicarlo al hacer clic). */
+  private regionWhy: 'frame' | 'open' | null = null;
   private regionTimer: ReturnType<typeof setTimeout> | null = null;
+  private skip: { rt: SheetRuntime | null; minWidth: number; paths: Uint8Array | null } = { rt: null, minWidth: 0, paths: null };
+  /** Enganche elegido con Tab entre los candidatos del radio, y dónde estaba el cursor al empezar a elegir. */
+  private snapCycle = 0;
+  private cycleAt: Pt | null = null;
+  private snapInfo: { index: number; count: number } | null = null;
   private typed: string | null = null;
   private keys = { space: false, shift: false };
   private board!: BoardColors;
@@ -290,10 +307,10 @@ export class ViewerController {
       unitName: sheet.kind === 'pdf' ? 'pt' : sheet.kind === 'image' ? 'px' : 'u',
       colors: this.colors,
       draft: this.draftView(sheet, partidas.get(ui.activePartidaId ?? '')),
-      snap: this.snap,
+      snap: this.snap ? { ...this.snap, index: this.snapInfo?.index ?? 0, count: this.snapInfo?.count ?? 1 } : null,
       activeVertex: this.activeVertex,
       pick: this.tool === 'pick' ? (this.pick?.shape ?? null) : this.preview,
-      region: this.tool === 'region' ? (this.region?.outer ?? null) : null,
+      region: this.tool === 'region' && this.region ? { outer: this.region.outer, holes: ui.regionIslands ? this.region.holes : [], label: [this.fmtArea(this.region.area), `Perímetro ${this.fmtLen(this.region.perimeter)}`] } : null,
       typed: this.typed,
       cursorScreen: this.cursorScreen,
       marks: this.marks,
@@ -312,18 +329,32 @@ export class ViewerController {
     if (ui.tool !== this.tool) {
       this.tool = ui.tool;
       this.resetTool();
+      this.regionTip();
     }
     this.overCanvas.style.cursor = this.cursorStyle();
     this.setStatus({ hint: sheet ? HINTS[this.tool] : '' });
     this.invalidate(false);
   };
 
+  /** Al usar por primera vez el área automática en un PDF sin capas: cómo evitar que las cotas partan los ambientes. */
+  private regionTip(): void {
+    const rt = this.runtime;
+    if (this.tool !== 'region' || !rt || rt.kind !== 'pdf' || !rt.vector || rt.layers.length > 0 || store.get().ui.regionMinWidth > 0 || regionTipShown.has(rt.sheetId)) return;
+    if (new Set(rt.styles.filter((st) => st.stroke && st.paths > 0).map((st) => st.width)).size < 2) return;
+    regionTipShown.add(rt.sheetId);
+    store.toast('Este PDF no trae capas. Si las cotas o los muebles parten un ambiente, elige arriba «Todas las líneas → Solo las más gruesas».', 'info', undefined, 9000);
+  }
+
   private resetTool(): void {
     this.draft = null;
     this.typed = null;
     this.pick = null;
     this.region = null;
+    this.regionWhy = null;
     this.snap = null;
+    this.snapInfo = null;
+    this.snapCycle = 0;
+    this.cycleAt = null;
     this.activeVertex = null;
   }
 
@@ -488,14 +519,44 @@ export class ViewerController {
   private resolve(pt: Pt, from: Pt | null, exclude: string | null = null): { p: Pt; snap: SnapHit | null } {
     const raw = toSheet(this.view, pt.x, pt.y);
     const ui = store.get().ui;
-    if (ui.snapOn) {
-      const hit = snapPoint(this.runtime?.vector ?? null, raw, { modes: ui.snaps, radius: SNAP_PX / this.view.zoom, from, layerHidden: this.layerHidden, extra: this.ownVertices(exclude) });
-      if (hit) return { p: { x: hit.x, y: hit.y }, snap: hit };
+    const ortho = this.keys.shift && from !== null;
+    // Al mover el cursor se vuelve al mejor candidato; Tab solo elige entre los de un mismo sitio.
+    if (this.cycleAt && Math.hypot(pt.x - this.cycleAt.x, pt.y - this.cycleAt.y) > 4) {
+      this.snapCycle = 0;
+      this.cycleAt = null;
     }
-    if (this.keys.shift && from) {
+    this.snapInfo = null;
+    if (ui.snapOn) {
+      // En ortogonal solo mandan los puntos característicos: «sobre la línea» y «perpendicular» desharían el ángulo recto.
+      const modes = ortho ? { ...ui.snaps, nearest: false, perpendicular: false } : ui.snaps;
+      const all = snapCandidates(this.runtime?.vector ?? null, raw, { modes, radius: SNAP_PX / this.view.zoom, from, layerHidden: this.layerHidden, extra: this.ownVertices(exclude), merge: 1.5 / this.view.zoom });
+      // Tab elige entre los puntos característicos (extremos, cruces, puntos medios); «perpendicular» y «sobre la
+      // línea» solo valen cuando no hay ninguno.
+      const points = all.filter((h) => h.kind !== 'nearest' && h.kind !== 'perpendicular');
+      const list = points.length ? points : all.slice(0, 1);
+      if (list.length) {
+        const index = this.snapCycle % list.length;
+        const hit = list[index];
+        this.snapInfo = { index, count: list.length };
+        return { p: { x: hit.x, y: hit.y }, snap: hit };
+      }
+    }
+    if (ortho) {
       return Math.abs(raw.x - from.x) >= Math.abs(raw.y - from.y) ? { p: { x: raw.x, y: from.y }, snap: null } : { p: { x: from.x, y: raw.y }, snap: null };
     }
     return { p: raw, snap: null };
+  }
+
+  /** Tab: pasa al siguiente punto de enganche de los que hay bajo el cursor. Devuelve false si no hay entre qué elegir. */
+  private cycleSnap(back: boolean): boolean {
+    const at = this.cursorScreen;
+    if (!at || !this.snapInfo || this.snapInfo.count < 2 || this.gesture?.kind === 'pinch') return false;
+    const n = this.snapInfo.count;
+    this.snapCycle = (this.snapInfo.index + (back ? n - 1 : 1)) % n;
+    this.cycleAt = { x: at.x, y: at.y };
+    if (this.gesture?.kind === 'vertex') this.dragVertex(this.gesture, at);
+    else this.hover(at);
+    return true;
   }
 
   private lastDraftPoint(): Pt | null {
@@ -534,15 +595,14 @@ export class ViewerController {
       const hud: string[] = [];
       if (pts.length && cur) {
         const all = [...pts, cur];
-        const seg = dist(pts[pts.length - 1], cur);
+        const last = pts[pts.length - 1];
+        const seg = dist(last, cur);
+        // Ángulo del tramo como en un plano: 0° hacia la derecha, antihorario.
+        const angle = seg > 0 ? ` · ${formatNumber((((Math.atan2(last.y - cur.y, cur.x - last.x) * 180) / Math.PI + 360) % 360), 1)}°` : '';
+        hud.push(`Tramo ${this.fmtLen(seg)}${angle}`);
         if (d.kind === 'line') {
-          const total = rawQuantities('line', [{ v: all }]).L;
-          hud.push(`Tramo ${this.fmtLen(seg)}`);
-          if (pts.length > 1) hud.push(`Total ${this.fmtLen(total)}`);
-        } else {
-          hud.push(`Tramo ${this.fmtLen(seg)}`);
-          if (all.length >= 3) hud.push(`Área ${this.fmtArea(rawQuantities('area', [{ v: all, closed: true }]).A)}`);
-        }
+          if (pts.length > 1) hud.push(`Total ${this.fmtLen(rawQuantities('line', [{ v: all }]).L)}`);
+        } else if (all.length >= 3) hud.push(`Área ${this.fmtArea(rawQuantities('area', [{ v: all, closed: true }]).A)}`);
       }
       return { kind: d.kind, pts, cursor: cur, color, hud };
     }
@@ -717,6 +777,7 @@ export class ViewerController {
     this.snap = null;
     this.pick = null;
     this.region = null;
+    this.snapInfo = null;
     if (store.get().ui.hoverId) store.setUi({ hoverId: null });
     this.invalidate(false);
   };
@@ -787,21 +848,59 @@ export class ViewerController {
     this.invalidate(false);
   }
 
-  private detectRegion(p: Pt): { outer: Pt[]; holes: Pt[][] } | null {
-    const v = this.runtime?.vector;
+  /** Trazos que no delimitan recintos con el grosor mínimo elegido (PDF): los rellenos y las líneas más finas. */
+  private thinPaths(minWidth: number): Uint8Array | null {
+    const rt = this.runtime;
+    if (!rt?.vector || rt.kind !== 'pdf' || !(minWidth > 0)) return null;
+    if (this.skip.rt === rt && this.skip.minWidth === minWidth) return this.skip.paths;
+    const v = rt.vector;
+    const paths = new Uint8Array(v.pathCount);
+    for (let i = 0; i < v.pathCount; i++) {
+      const st = rt.styles[v.pathStyle[i]];
+      if (!st || !st.stroke || st.width < minWidth - 1e-6) paths[i] = 1;
+    }
+    this.skip = { rt, minWidth, paths };
+    return paths;
+  }
+
+  private detectRegion(p: Pt): Region | null {
+    const rt = this.runtime;
+    const v = rt?.vector;
     const sheet = currentSheet();
-    if (!v || !sheet) return null;
+    this.regionWhy = 'open';
+    if (!rt || !v || !sheet) return null;
+    const ui = store.get().ui;
     const hidden = this.layerHidden;
+    const thin = this.thinPaths(ui.regionMinWidth);
     const k = this.mPerUnit();
-    const gap = store.get().ui.regionGap;
     const res = findRegion(v.xy, p, {
-      bridge: k !== null && gap > 0 ? gap / k : 0,
-      eps: sheet.kind === 'pdf' ? 0.05 : Math.max(sheet.w, sheet.h) * 1e-6,
+      bridge: k !== null && ui.regionGap > 0 ? ui.regionGap / k : 0,
+      // Dos extremos son el mismo punto si distan menos que la resolución del archivo: en un PDF impreso a 600 ppp
+      // una pared que acaba en otra puede quedarse a un paso de rejilla de tocarla.
+      eps: sheet.kind === 'pdf' ? Math.min(0.6, Math.max(0.05, rt.grid * 1.05)) : Math.max(sheet.w, sheet.h) * 1e-6,
       bounds: { minX: 0, minY: 0, maxX: sheet.w, maxY: sheet.h },
       query: (a, b, c, d) => queryBox(v, a, b, c, d),
-      accept: hidden ? (i) => !hidden[v.pathLayer[v.pathOf[i]]] : undefined,
+      accept: hidden || thin ? (i) => !(hidden && hidden[v.pathLayer[v.pathOf[i]]]) && !(thin && thin[v.pathOf[i]]) : undefined,
     });
-    return res.ok ? { outer: res.outer, holes: res.holes } : null;
+    if (!res.ok) return null;
+    if (sheet.kind === 'pdf') {
+      // Lo que cierra alrededor de medio pliego no es un ambiente: es el marco de la lámina (el recinto está abierto).
+      const box = emptyBBox();
+      for (const q of res.outer) {
+        if (q.x < box.minX) box.minX = q.x;
+        if (q.x > box.maxX) box.maxX = q.x;
+        if (q.y < box.minY) box.minY = q.y;
+        if (q.y > box.maxY) box.maxY = q.y;
+      }
+      if ((box.maxX - box.minX) * (box.maxY - box.minY) >= 0.5 * sheet.w * sheet.h) {
+        this.regionWhy = 'frame';
+        return null;
+      }
+    }
+    this.regionWhy = null;
+    let area = res.area;
+    if (ui.regionIslands) for (const h of res.holes) area -= rawQuantities('area', [{ v: h, closed: true }]).A;
+    return { outer: res.outer, holes: res.holes, area: Math.max(0, area), perimeter: res.perimeter };
   }
 
   // -------------------------------------------------------------------------
@@ -1064,19 +1163,30 @@ export class ViewerController {
   }
 
   private clickRegion(pt: Pt): void {
-    if (!this.runtime?.vector) {
+    const rt = this.runtime;
+    if (!rt?.vector) {
       store.toast('Esta lámina es una imagen: no se pueden detectar recintos. Dibuja el contorno con Área.', 'info');
       return;
     }
     const region = this.detectRegion(toSheet(this.view, pt.x, pt.y));
-    const partida = store.get().project.partidas.find((p) => p.id === store.get().ui.activePartidaId);
-    if (!region || !partida) {
-      if (!region) store.toast('Aquí no hay un recinto cerrado (puede tener una abertura). Dibuja el contorno con Área, enganchando a las esquinas.', 'info');
+    const ui = store.get().ui;
+    const partida = store.get().project.partidas.find((p) => p.id === ui.activePartidaId);
+    if (!region) {
+      const thick = rt.kind === 'pdf' && ui.regionMinWidth === 0 && rt.layers.length === 0 ? ' Si lo parten las cotas o los muebles, abre «Todas las líneas» en la barra de arriba y deja solo las gruesas.' : '';
+      store.toast(
+        this.regionWhy === 'frame'
+          ? `Lo único que cierra aquí es el marco de la lámina: el ambiente está abierto (una puerta, un vano).${thick} También puedes ampliar el cierre de vanos o dibujar el contorno con Área (A).`
+          : `Aquí no hay un recinto cerrado.${thick} Amplía el cierre de vanos o dibuja el contorno con Área (A), enganchando a las esquinas.`,
+        'info',
+        undefined,
+        8000,
+      );
       return;
     }
+    if (!partida) return;
     this.region = null;
     if (partida.base === 'L') addMeasurement({ kind: 'line', parts: [{ v: region.outer, closed: true }] });
-    else addMeasurement({ kind: 'area', parts: [{ v: region.outer, closed: true }] });
+    else addMeasurement({ kind: 'area', parts: [{ v: region.outer, closed: true }, ...(ui.regionIslands ? region.holes.map((h): Part => ({ v: h, closed: true, hole: true })) : [])] });
   }
 
   // -------------------------------------------------------------------------
@@ -1115,6 +1225,13 @@ export class ViewerController {
       return;
     }
     if (mod || e.altKey) return;
+    if (key === 'Tab') {
+      // Solo con el cursor sobre el plano y varios puntos entre los que elegir; si no, Tab sigue moviendo el foco.
+      if (this.tool !== 'select' || this.gesture?.kind === 'vertex') {
+        if (this.cycleSnap(e.shiftKey)) e.preventDefault();
+      }
+      return;
+    }
     if (key === 'Shift') {
       this.keys.shift = true;
       if (this.cursorScreen && !this.gesture) this.hover(this.cursorScreen);

@@ -4,7 +4,11 @@
 import { useEffect, useRef } from 'react';
 import { FileUp, Play, TriangleAlert } from 'lucide-react';
 import { openPlanFiles } from '../app/actions';
+import { fileBaseName, safeName } from '../app/export';
+import { renderMarkedSheet } from '../app/plan-image';
+import { getRuntime } from '../app/plans';
 import { buildSampleProject } from '../app/sample-project';
+import { saveFile } from '../app/save';
 import { store, useStore } from '../app/store';
 import { viewer, ViewerController } from '../viewer/controller';
 import { PLAN_ACCEPT, pickFiles } from './files';
@@ -23,6 +27,24 @@ export async function loadSample(): Promise<void> {
   } catch (e) {
     store.setUi({ busy: null });
     store.toast(e instanceof Error ? e.message : 'No se pudo preparar el ejemplo.', 'error');
+  }
+}
+
+/** Guarda la lámina actual como imagen, con sus mediciones dibujadas y la leyenda de lo medido (plano de sustento). */
+export async function exportSheetImage(): Promise<void> {
+  const { project, ui } = store.get();
+  const sheet = project.sheets.find((x) => x.id === ui.sheetId);
+  if (!sheet) return void store.toast('Abre primero un plano.');
+  store.setUi({ busy: 'Preparando la imagen del plano…' });
+  try {
+    const blob = await renderMarkedSheet(project, sheet, await getRuntime(sheet));
+    store.setUi({ busy: null });
+    const r = await saveFile(`${fileBaseName(project).replace(/^Metrados-/, 'Plano-')}-${safeName(sheet.name) || 'lamina'}`.slice(0, 110) + '.png', blob, 'image/png');
+    if (r === 'saved') store.toast('Imagen guardada: la lámina con sus mediciones y la leyenda de lo medido.', 'ok');
+    else if (r === 'failed') store.toast('No se pudo guardar la imagen.', 'error');
+  } catch (e) {
+    store.setUi({ busy: null });
+    store.toast(e instanceof Error ? e.message : 'No se pudo preparar la imagen.', 'error');
   }
 }
 

@@ -2,7 +2,7 @@
  * Barra superior: nombre del proyecto, abrir planos, deshacer, hoja de metrados y menú general.
  */
 import { useSyncExternalStore } from 'react';
-import { CircleHelp, ClipboardCopy, FileArchive, FileSpreadsheet, FileText, FileUp, FolderOpen, Menu as MenuIcon, Monitor, Moon, PanelRightClose, PanelRightOpen, Redo2, Save, Sun, Table2, Undo2 } from 'lucide-react';
+import { CircleHelp, ClipboardCopy, FileArchive, FileSpreadsheet, FileText, FileUp, FolderOpen, ImageDown, Menu as MenuIcon, Monitor, Moon, PanelRightClose, PanelRightOpen, Redo2, Save, Sun, Table2, Undo2 } from 'lucide-react';
 import { fileBaseName } from '../app/export';
 import { getSaveState, subscribeSaveState } from '../app/persist';
 import { exportProjectFile } from '../app/project-file';
@@ -11,7 +11,7 @@ import { store, useStore, type ThemeChoice } from '../app/store';
 import { openProjectFile } from './Dialogs';
 import { cx, Menu, MenuItem } from './kit';
 import { copyTable, exportCsv, exportExcel } from './MetradoTable';
-import { openPlanDialog } from './Viewer';
+import { exportSheetImage, openPlanDialog } from './Viewer';
 
 async function saveProjectCopy(): Promise<void> {
   const project = store.get().project;
@@ -55,6 +55,7 @@ export function TopBar() {
   const panelOpen = useStore((s) => s.ui.panelOpen);
   const theme = useStore((s) => s.ui.theme);
   const hasPartidas = useStore((s) => s.project.partidas.length > 0);
+  const hasSheet = useStore((s) => s.ui.sheetId !== null);
   return (
     <header className="z-40 flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-panel pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] print:hidden">
       <div className="flex shrink-0 items-center gap-2" aria-label="Metrado Lab">
@@ -108,6 +109,9 @@ export function TopBar() {
             </MenuItem>
             <MenuItem icon={<ClipboardCopy size={16} />} disabled={!hasPartidas} onClick={() => (close(), void copyTable())}>
               Copiar la hoja para pegar en Excel
+            </MenuItem>
+            <MenuItem icon={<ImageDown size={16} />} disabled={!hasSheet} onClick={() => (close(), void exportSheetImage())}>
+              Guardar la lámina con sus mediciones (PNG)
             </MenuItem>
             <div className="my-1 h-px bg-line" />
             <MenuItem icon={<Undo2 size={16} />} disabled={!canUndo} hint="Ctrl+Z" onClick={() => store.undo()}>

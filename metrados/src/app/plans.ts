@@ -39,6 +39,8 @@ export interface SheetRuntime {
   raster: boolean;
   /** Escalas 1:N que aparecen escritas en la lámina. */
   ratios: number[];
+  /** Paso de la rejilla de coordenadas del archivo en unidades de lámina (PDF); 0 si no se aprecia o no aplica. */
+  grid: number;
   /** Solo DXF. */
   dxf?: DxfScene;
 }
@@ -156,6 +158,7 @@ async function buildRuntime(sheet: Sheet): Promise<SheetRuntime> {
       texts: pv.texts,
       raster: pv.raster,
       ratios: detectScales(pv.texts.map((t) => t.str)),
+      grid: pv.grid,
     };
   }
   if (sheet.kind === 'dxf') {
@@ -177,6 +180,7 @@ async function buildRuntime(sheet: Sheet): Promise<SheetRuntime> {
       texts: scene.texts,
       raster: false,
       ratios: [],
+      grid: 0,
       dxf: scene,
     };
   }
@@ -200,6 +204,7 @@ async function buildRuntime(sheet: Sheet): Promise<SheetRuntime> {
     texts: [],
     raster: true,
     ratios: [],
+    grid: 0,
   };
 }
 

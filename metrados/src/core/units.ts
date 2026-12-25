@@ -116,6 +116,13 @@ export function detectScales(texts: Iterable<string>): number[] {
       add(m[1], 3);
       seen.add(m.index ?? 0);
     }
+    // Sistema imperial: 1/4" = 1'-0" (1:48), 1 1/2" = 1'-0" (1:8), 1" = 20' (1:240)…
+    for (const m of t.matchAll(/(?<![\d/.'])(?:(\d{1,2})\s+)?(\d{1,2})(?:\s*\/\s*(\d{1,2}))?\s*(?:"|”|''|IN\.?)\s*=\s*(\d{1,4})\s*(?:'|’|FT\.?)(?:\s*-?\s*(\d{1,2})\s*(?:"|”))?/g)) {
+      const paper = m[3] ? Number(m[1] ?? 0) + Number(m[2]) / Number(m[3]) : Number(m[2]);
+      const real = Number(m[4]) * 12 + Number(m[5] ?? 0);
+      if (m[1] !== undefined && !m[3]) continue;
+      if (paper > 0 && real > 0) add(String(Math.round((real / paper) * 100) / 100), 3);
+    }
     for (const m of t.matchAll(/(?<![\d.,/:])1\s*([:/])\s*(\d{1,5})(?![\d"'’”/.,:])/g)) {
       const n = Number(m[2]);
       if (m[1] === '/' && (INCH_DENOMINATORS.has(n) || n < 5)) continue;

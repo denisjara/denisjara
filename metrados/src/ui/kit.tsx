@@ -151,8 +151,9 @@ export function MenuItem({ icon, children, onClick, danger, disabled, hint }: { 
 }
 
 /**
- * Campo para un número: admite punto o coma decimal y confirma al salir o con Intro.
- * `value` undefined = vacío. Con `onChange(undefined)` se borra el valor.
+ * Campo para un número: admite punto o coma decimal y aplica el valor según se teclea (así los totales y los botones
+ * que dependen de él responden al momento); lo que no es un número se marca al salir del campo.
+ * `value` undefined = vacío. Con `onChange(undefined)` se borra el valor. `onEnter`: Intro confirma (p. ej. guarda).
  */
 export function NumberField({
   id,
@@ -164,6 +165,7 @@ export function NumberField({
   ariaLabel,
   autoFocus,
   allowNegative,
+  onEnter,
 }: {
   id?: string;
   value: number | undefined;
@@ -174,6 +176,7 @@ export function NumberField({
   ariaLabel?: string;
   autoFocus?: boolean;
   allowNegative?: boolean;
+  onEnter?: () => void;
 }) {
   const show = (v: number | undefined): string => (v === undefined || !Number.isFinite(v) ? '' : String(Number(v.toFixed(Math.max(decimals, 4)))));
   const [text, setText] = useState(show(value));
@@ -183,20 +186,22 @@ export function NumberField({
     if (!focused) setText(show(value));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value, focused]);
-  const commit = () => {
-    const t = text.trim();
+  /** Aplica el texto si es un número válido. `final`: al salir del campo, lo que no vale se marca en rojo. */
+  const commit = (raw: string, final: boolean): boolean => {
+    const t = raw.trim();
     if (!t) {
       setBad(false);
       if (value !== undefined) onChange(undefined);
-      return;
+      return true;
     }
     const n = parseNumber(t);
     if (n === null || (!allowNegative && n < 0)) {
-      setBad(true);
-      return;
+      if (final) setBad(true);
+      return false;
     }
     setBad(false);
     if (n !== value) onChange(n);
+    return true;
   };
   return (
     <input
@@ -217,15 +222,20 @@ export function NumberField({
       onChange={(e) => {
         setText(e.target.value);
         setBad(false);
+        commit(e.target.value, false);
       }}
       onBlur={() => {
         setFocused(false);
-        commit();
+        commit(text, true);
       }}
       onKeyDown={(e) => {
         if (e.key === 'Enter') {
-          commit();
-          e.currentTarget.blur();
+          const ok = commit(text, true);
+          if (ok && onEnter) {
+            e.preventDefault();
+            // (un instante: que el valor recién aplicado llegue antes al estado de quien confirma)
+            setTimeout(onEnter, 0);
+          } else e.currentTarget.blur();
         } else if (e.key === 'Escape') {
           setText(show(value));
           setBad(false);
@@ -247,8 +257,10 @@ export function Toasts() {
       {toasts.map((t) => (
         <div
           key={t.id}
+          // Estrecho y transparente al ratón (salvo sus botones): un aviso no debe tapar los botones del trazo en curso
+          // ni llevarse el clic que iba al plano.
           className={cx(
-            'pointer-events-auto flex max-w-xl animate-pop-in items-start gap-3 rounded-lg border px-3.5 py-2.5 shadow-pop',
+            'flex max-w-xl animate-pop-in items-start gap-3 rounded-lg border px-3.5 py-2.5 shadow-pop md:max-w-[23rem]',
             t.kind === 'error' ? 'border-danger/40 bg-danger-soft text-ink' : 'border-line bg-panel',
           )}
         >
@@ -257,7 +269,7 @@ export function Toasts() {
           {t.action && (
             <button
               type="button"
-              className="shrink-0 font-bold text-accent-text hover:underline"
+              className="pointer-events-auto shrink-0 font-bold text-accent-text hover:underline"
               onClick={() => {
                 t.action!.run();
                 store.dismissToast(t.id);
@@ -266,7 +278,7 @@ export function Toasts() {
               {t.action.label}
             </button>
           )}
-          <button type="button" className="-mr-1 shrink-0 text-ink-3 hover:text-ink" onClick={() => store.dismissToast(t.id)} aria-label="Cerrar aviso">
+          <button type="button" className="pointer-events-auto -mr-1 shrink-0 text-ink-3 hover:text-ink" onClick={() => store.dismissToast(t.id)} aria-label="Cerrar aviso">
             <X size={16} />
           </button>
         </div>

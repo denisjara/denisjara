@@ -19,14 +19,18 @@ function today(): string {
   return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 }
 
-export function fileBaseName(project: Project): string {
-  const clean = project.name
+/** Texto apto para un nombre de archivo: sin tildes ni signos, con guiones en vez de espacios. */
+export function safeName(text: string): string {
+  return text
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
     .replace(/[^\w\- ]+/g, '')
     .trim()
     .replace(/\s+/g, '-');
-  return `Metrados-${clean || 'proyecto'}`.slice(0, 80);
+}
+
+export function fileBaseName(project: Project): string {
+  return `Metrados-${safeName(project.name) || 'proyecto'}`.slice(0, 80);
 }
 
 export function buildWorkbook(project: Project): Uint8Array {

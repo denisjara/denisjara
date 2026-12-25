@@ -353,6 +353,8 @@ export interface SnapQuery {
   extra?: readonly Pt[];
   /** Trazos que se ignoran: skipPath[trazo] = 1 (líneas más finas que el mínimo elegido…). */
   skipPath?: Uint8Array | null;
+  /** Dos candidatos más juntos que esto (unidades de lámina) son el mismo: en pantalla no se distinguen. */
+  merge?: number;
 }
 
 const MAX_CELL_SPAN = 24;
@@ -437,7 +439,7 @@ export function snapCandidates(data: VectorData | null, p: Pt, q: SnapQuery): Sn
   found.sort((a, b) => a.score - b.score);
   const out: SnapHit[] = [];
   // Un mismo sitio (el extremo compartido por varias líneas, que además es su cruce) cuenta una vez: el mejor.
-  const same = Math.max(radius * 1e-6, 1e-12);
+  const same = Math.max(q.merge ?? 0, radius * 1e-6, 1e-12);
   for (const f of found) {
     if (!out.some((o) => Math.abs(o.x - f.hit.x) <= same && Math.abs(o.y - f.hit.y) <= same)) out.push(f.hit);
     if (out.length >= 24) break;

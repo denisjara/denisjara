@@ -60,6 +60,26 @@ function LayerList({ sheet, rt }: { sheet: Sheet; rt: SheetRuntime }) {
   );
 }
 
+/** Hasta dónde puede ser exacta una medida leída de esta lámina: lo decide el archivo, no la app. */
+function ReadingPrecision({ sheet, rt }: { sheet: Sheet; rt: SheetRuntime }) {
+  const sc = sheet.scales.find((x) => x.id === sheet.activeScaleId);
+  const mm = (v: number): string => `${fmt(v, v < 1 ? 2 : 1)} mm`;
+  let text: string;
+  if (sheet.kind === 'dxf') text = 'DXF: las coordenadas se leen con doble precisión, tal como se dibujaron. La exactitud es la del propio dibujo.';
+  else if (sheet.kind === 'image' || rt.raster) text = sc ? `Imagen: cada píxel son ${mm(sc.mPerUnit * 1000)} de obra. La precisión depende del escaneo y de dónde hagas clic.` : 'Imagen: no tiene líneas que leer. Calibra con una cota y marca los puntos con mucho zoom.';
+  else if (rt.grid > 0) {
+    const dpi = 72 / rt.grid;
+    const res = Math.abs(dpi - Math.round(dpi)) < 0.01 && dpi >= 72 ? ` (${Math.round(dpi)} ppp)` : '';
+    text = `Este PDF guarda sus coordenadas en pasos de ${fmt(rt.grid, rt.grid < 0.01 ? 4 : 3)} pt${res}${sc ? `: ${mm(rt.grid * sc.mPerUnit * 1000)} de obra a esta escala` : ''}. Ninguna medida leída de él puede ser más fina que eso.`;
+  } else text = 'Este PDF guarda sus coordenadas con decimales libres: la lectura es tan fina como el archivo (milésimas de milímetro en el papel).';
+  return (
+    <section className="mt-4">
+      <h3 className="rotulo">Precisión de la lectura</h3>
+      <p className="mt-1 text-2xs text-ink-2">{text}</p>
+    </section>
+  );
+}
+
 function LaminasTab() {
   const project = useStore((s) => s.project);
   const sheetId = useStore((s) => s.ui.sheetId);
@@ -183,6 +203,7 @@ function LaminasTab() {
               <DraftingCompass size={15} /> Calibrar con una cota
             </button>
           </div>
+          {rt ? <ReadingPrecision sheet={sheet} rt={rt} /> : null}
           {rt ? <LayerList sheet={sheet} rt={rt} /> : null}
         </section>
       )}
@@ -213,8 +234,14 @@ const center = (part: Part): Pt => {
 
 /** Clave de un trazo para descartar duplicados exactos (un mismo contorno pintado como relleno y como línea). */
 function partKey(part: Part): string {
-  let k = `${part.v.length}`;
-  for (let i = 0; i < part.v.length && i < 5; i++) k += `|${part.v[i].x.toFixed(4)},${part.v[i].y.toFixed(4)}`;
+  const v = part.v;
+  // Una misma línea puede estar dibujada en los dos sentidos: se compara empezando por su extremo "menor".
+  const flip = v.length === 2 && !v[0].b && !v[0].c && (v[1].x < v[0].x || (v[1].x === v[0].x && v[1].y < v[0].y));
+  let k = `${v.length}${part.closed ? 'c' : ''}`;
+  for (let i = 0; i < v.length && i < 5; i++) {
+    const q = flip ? v[v.length - 1 - i] : v[i];
+    k += `|${q.x.toPrecision(12)},${q.y.toPrecision(12)},${q.b ?? ''}`;
+  }
   return k;
 }
 
@@ -246,9 +273,16 @@ function collectDxf(rt: SheetRuntime, pred: (index: number) => boolean) {
     const parts: Part[] = [];
     const points: Pt[] = [];
     const hatchRings = new Map<number, Part[]>();
+    // Las líneas dibujadas dos veces una encima de otra (frecuente en CAD) cuentan una sola.
+    const seen = new Set<string>();
     for (let i = 0; i < scene.paths.length && parts.length + points.length < MAX_GROUP; i++) {
       const p = scene.paths[i];
       if (!pred(i)) continue;
+      if (p.hatch < 0) {
+        const key = partKey(p.part);
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
       if (base === 'N') points.push(center(p.part));
       else if (base === 'L') {
         if (!p.fill && p.hatch < 0) parts.push(p.part);

@@ -56,7 +56,7 @@ function ScaleDialog({ d }: { d: Extract<Dialog, { type: 'scale' }> }) {
 
   const save = () => {
     if (!mPerUnit) return;
-    const auto = mode === 'ratio' ? `Escala 1:${fmt(ratio!, Number.isInteger(ratio!) ? 0 : 2)}` : mode === 'units' ? `1 unidad = 1 ${unit === 'm' ? 'metro' : UNIT_LABEL[unit].replace(/s$/, '')}` : `Calibrada con cota de ${fmt(real!, 2)} m`;
+    const auto = mode === 'ratio' ? `Escala 1:${fmt(ratio!, Number.isInteger(ratio!) ? 0 : 2)}` : mode === 'units' ? `1 unidad = 1 ${unit === 'm' ? 'metro' : UNIT_LABEL[unit].replace(/s$/, '')}` : `Calibrada con cota de ${String(Number(real!.toFixed(4)))} m`;
     const scale: ScaleDef = { id: existing?.id ?? newId('esc'), name: name.trim() || auto, mPerUnit, source: mode === 'ratio' ? 'ratio' : mode === 'units' ? 'units' : 'calibration' };
     if (mode === 'ratio') scale.ratio = ratio;
     if (mode === 'units') scale.unit = unit;
@@ -114,7 +114,7 @@ function ScaleDialog({ d }: { d: Extract<Dialog, { type: 'scale' }> }) {
           </label>
           <div className="mt-1 flex items-center gap-2">
             <span className="num text-lg font-bold">1 :</span>
-            <NumberField id="scale-ratio" className="!w-28 text-lg font-bold" value={ratio} onChange={setRatio} placeholder="50" autoFocus />
+            <NumberField id="scale-ratio" className="!w-28 text-lg font-bold" value={ratio} onChange={setRatio} onEnter={save} placeholder="50" autoFocus />
           </div>
           {rt && rt.ratios.length > 0 && (
             <p className="mt-2 text-2xs text-ink-2">
@@ -183,7 +183,7 @@ function ScaleDialog({ d }: { d: Extract<Dialog, { type: 'scale' }> }) {
               <label className="rotulo mt-3 block" htmlFor="scale-real">
                 Distancia real entre esos puntos (metros)
               </label>
-              <NumberField id="scale-real" className="mt-1 !w-40 text-lg font-bold" value={real} onChange={setReal} placeholder="p. ej. 10.00" autoFocus />
+              <NumberField id="scale-real" className="mt-1 !w-40 text-lg font-bold" value={real} onChange={setReal} onEnter={save} placeholder="p. ej. 10.00" autoFocus />
               {equivalent && (
                 <p className="num mt-3 rounded-md bg-panel-2 px-2.5 py-2">
                   Equivale a una escala <b>1:{fmt(equivalent, 2)}</b>

@@ -41,6 +41,13 @@ export interface UiState {
   snaps: SnapModes;
   /** Área automática: ancho máximo (en metros) de los vanos que se cierran solos; 0 = no cerrar ninguno. */
   regionGap: number;
+  /**
+   * Área automática en PDF: grosor mínimo (en puntos) de las líneas que delimitan un recinto; 0 = todas. Sirve
+   * para que las cotas y el mobiliario, dibujados con pluma fina, no partan los ambientes cuando el PDF no trae capas.
+   */
+  regionMinWidth: number;
+  /** Área automática: restar lo que queda dentro del recinto (columnas, ductos). */
+  regionIslands: boolean;
   panelTab: PanelTab;
   panelOpen: boolean;
   tableOpen: boolean;
@@ -95,6 +102,8 @@ export class Store {
         snapOn: true,
         snaps: { ...ALL_SNAPS },
         regionGap: 1.2,
+        regionMinWidth: 0,
+        regionIslands: false,
         panelTab: 'partidas',
         panelOpen: typeof window === 'undefined' ? true : window.innerWidth >= 900,
         tableOpen: false,

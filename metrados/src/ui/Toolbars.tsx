@@ -1,8 +1,8 @@
 /**
  * Controles que flotan sobre el plano: herramientas, opciones de la medición en curso y zoom.
  */
-import type { ReactNode } from 'react';
-import { Check, ChevronDown, CircleMinus, DraftingCompass, ListPlus, Magnet, MapPin, Maximize, Minus, MousePointer2, PaintBucket, Pentagon, Pipette, Plus, RectangleHorizontal, Ruler, Tag, TriangleAlert, Undo2, Waypoints, X } from 'lucide-react';
+import { useMemo, type ReactNode } from 'react';
+import { Check, ChevronDown, CircleMinus, DraftingCompass, ListPlus, Magnet, MapPin, Maximize, Minus, MousePointer2, PaintBucket, Pentagon, Pipette, Plus, RectangleHorizontal, Ruler, SquareDot, Tag, TriangleAlert, Undo2, Waypoints, X } from 'lucide-react';
 import { selectPartida, setActiveScale, setTool, TOOL_BASES, TOOL_LABEL } from '../app/actions';
 import { store, useStore, type ToolId } from '../app/store';
 import { formulaText } from '../core/metrado';
@@ -10,7 +10,7 @@ import type { ScaleDef, Sheet } from '../core/model';
 import { ratioFromMPerUnit } from '../core/units';
 import type { SnapModes } from '../core/vector';
 import { viewer } from '../viewer/controller';
-import { cx, fmt, Menu, MenuItem, Swatch, useViewerStatus } from './kit';
+import { cx, fmt, Menu, MenuItem, Swatch, useRuntime, useViewerStatus } from './kit';
 
 const TOOLS: { id: ToolId; icon: ReactNode; key: string; group: number }[] = [
   { id: 'select', icon: <MousePointer2 size={19} />, key: 'V', group: 0 },
@@ -66,9 +66,25 @@ export function OptionsBar() {
   const snapOn = useStore((s) => s.ui.snapOn);
   const snaps = useStore((s) => s.ui.snaps);
   const regionGap = useStore((s) => s.ui.regionGap);
+  const regionMinWidth = useStore((s) => s.ui.regionMinWidth);
+  const regionIslands = useStore((s) => s.ui.regionIslands);
   const showLabels = useStore((s) => s.project.settings.showLabels);
   const sheet = useStore((s) => s.project.sheets.find((x) => x.id === s.ui.sheetId) ?? null);
   const status = useViewerStatus();
+  const rt = useRuntime(tool === 'region' ? sheet : null);
+  // Grosores de línea del PDF (de fino a grueso) y cuántos trazos tienen ese grosor o más.
+  const widths = useMemo(() => {
+    if (!rt || rt.kind !== 'pdf') return [];
+    const byWidth = new Map<number, number>();
+    for (const st of rt.styles) if (st.stroke && st.paths > 0) byWidth.set(st.width, (byWidth.get(st.width) ?? 0) + st.paths);
+    const list = [...byWidth.entries()].sort((a, b) => a[0] - b[0]);
+    let rest = list.reduce((n, [, c]) => n + c, 0);
+    return list.map(([w, c]) => {
+      const item = { w, count: rest };
+      rest -= c;
+      return item;
+    });
+  }, [rt]);
   if (!sheet) return null;
   const active = partidas.find((p) => p.id === activeId) ?? null;
   const bases = TOOL_BASES[tool];
@@ -173,6 +189,55 @@ export function OptionsBar() {
               </div>
             )}
           </Menu>
+        )}
+
+        {tool === 'region' && widths.length > 1 && (
+          <Menu
+            label="Qué líneas delimitan un recinto"
+            className={cx('chip h-9 shrink-0 rounded-md', regionMinWidth > 0 && '!border-accent/60 !bg-accent-soft !text-accent-text')}
+            content={
+              <>
+                {regionMinWidth > 0 ? `Líneas ≥ ${fmt(regionMinWidth, 2)} pt` : 'Todas las líneas'}
+                <ChevronDown size={14} className="text-ink-3" />
+              </>
+            }
+          >
+            {(close) => (
+              <div className="w-72 max-w-[80vw]">
+                <p className="px-2.5 py-1.5 text-2xs text-ink-3">Las cotas y los muebles se dibujan con pluma fina y parten los ambientes. Elige desde qué grosor una línea cuenta como muro: mira qué se resalta al mover el cursor.</p>
+                <MenuItem
+                  icon={regionMinWidth === 0 ? <Check size={15} /> : undefined}
+                  hint={`${fmt(widths[0].count, 0)} trazos`}
+                  onClick={() => {
+                    store.setUi({ regionMinWidth: 0 });
+                    close();
+                  }}
+                >
+                  Todas las líneas
+                </MenuItem>
+                {widths.slice(1, 9).map((x) => (
+                  <MenuItem
+                    key={x.w}
+                    icon={regionMinWidth === x.w ? <Check size={15} /> : undefined}
+                    hint={`${fmt(x.count, 0)} trazos`}
+                    onClick={() => {
+                      store.setUi({ regionMinWidth: x.w });
+                      close();
+                    }}
+                  >
+                    Solo de {fmt(x.w, 2)} pt o más gruesas
+                  </MenuItem>
+                ))}
+              </div>
+            )}
+          </Menu>
+        )}
+
+        {tool === 'region' && (
+          <button type="button" className={cx('chip h-9 shrink-0 rounded-md', regionIslands && '!border-accent/60 !bg-accent-soft !text-accent-text')} aria-pressed={regionIslands} title="Restar del área lo que queda dentro del recinto: columnas, ductos, muebles fijos" onClick={() => store.setUi({ regionIslands: !regionIslands })}>
+            <SquareDot size={15} />
+            <span className="max-sm:hidden">Restar islas</span>
+          </button>
         )}
 
         <span className="mx-0.5 h-6 w-px shrink-0 bg-line" aria-hidden />
