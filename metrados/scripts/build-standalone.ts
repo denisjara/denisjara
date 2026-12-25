@@ -86,14 +86,36 @@ function build(): { html: string; page: string } {
   if (!meta.test(html)) throw new Error('Falta la meta CSP en index.html.');
   html = html.replace(meta, (_, a: string, b: string) => `${a}${productionCspPolicy(html, { standalone: true })}${b}`);
 
-  // Página sin esqueleto: título, estilos, contenido y scripts, en ese orden.
+  // Página para publicar: el mismo contenido en un documento completo y SIN la meta CSP (la plataforma que la aloja
+  // aplica la suya y añade sus propios scripts, que la nuestra bloquearía). Lleva la descripción con la que se la
+  // encuentra al buscar.
   const head = /<head>([\s\S]*?)<\/head>/i.exec(html)?.[1] ?? '';
   const body = /<body>([\s\S]*?)<\/body>/i.exec(html)?.[1] ?? '';
   const title = /<title>[\s\S]*?<\/title>/i.exec(head)?.[0] ?? '<title>Metrado Lab</title>';
   const blocks = [...head.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<style\b[^>]*>[\s\S]*?<\/style>|<script\b[^>]*>[\s\S]*?<\/script>/gi)].map((m) => m[0]);
-  const page = [title, '<meta name="claude:viewport-fit-sides" content="cover">', ...blocks, body.trim()].join('\n');
+  if (PAGE_SEARCH.length >= 600 || /["<>&]/.test(PAGE_SEARCH)) throw new Error('La descripción de la página debe tener menos de 600 caracteres y no llevar comillas ni marcas.');
+  const page = [
+    '<!DOCTYPE html>',
+    '<html lang="es">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    title,
+    `<meta name="claude:search" content="${PAGE_SEARCH}">`,
+    '<meta name="claude:viewport-fit-sides" content="cover">',
+    ...blocks,
+    '</head>',
+    '<body>',
+    body.trim(),
+    '</body>',
+    '</html>',
+  ].join('\n');
   return { html, page };
 }
+
+/** Qué es la página, qué se hace en ella y cómo se ve (para quien la busque entre sus páginas). */
+const PAGE_SEARCH =
+  'Metrado Lab es una aplicación para hacer metrados de obra directamente sobre planos en PDF, DXF o imagen. Se abre un plano, se fija la escala y se miden longitudes, áreas y cantidades por partida con el cursor enganchado a los vértices del dibujo; la hoja de metrados se arma sola y se exporta a Excel. Se ve como una mesa de dibujo con el plano al centro, las herramientas a la izquierda y el panel de partidas a la derecha. También se conoce como cómputo métrico, cubicación o takeoff de cantidades de construcción.';
 
 function main(): void {
   const { html, page } = build();

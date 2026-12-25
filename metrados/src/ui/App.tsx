@@ -3,6 +3,7 @@
  */
 import { Component, useEffect, useState, type ReactNode } from 'react';
 import { openPlanFiles } from '../app/actions';
+import { hotProject, keepHotSnapshot } from '../app/hot';
 import { loadLastProject, startAutosave } from '../app/persist';
 import { importProjectFile } from '../app/project-file';
 import { registerFile } from '../app/plans';
@@ -21,10 +22,14 @@ async function boot(): Promise<void> {
   if (started) return;
   started = true;
   store.setUi({ busy: 'Abriendo…' });
-  const last = await loadLastProject().catch(() => null);
-  if (last && (last.sheets.length > 0 || last.partidas.length > 0)) store.loadProject(last, { busy: null });
+  const [last, kept] = await Promise.all([loadLastProject().catch(() => null), hotProject()]);
+  const saved = last && (last.sheets.length > 0 || last.partidas.length > 0) ? last : null;
+  // Tras una recarga provocada por una versión nueva de la página, manda lo más reciente de los dos.
+  const project = kept && (!saved || kept.updatedAt >= saved.updatedAt) ? kept : saved;
+  if (project) store.loadProject(project, { busy: null });
   else await loadSample();
   startAutosave();
+  keepHotSnapshot(() => store.get().project);
 }
 
 async function handleDroppedFiles(files: File[]): Promise<void> {
