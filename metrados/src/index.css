@@ -216,7 +216,8 @@
       background-color 120ms,
       color 120ms;
   }
-  .icon-btn:hover:not(:disabled) {
+  /* El resalte al pasar por encima no debe tapar el estado activo (en táctil, el «hover» se queda pegado tras tocar). */
+  .icon-btn:hover:not(:disabled):not([aria-pressed='true']):not([data-active='true']) {
     background: rgb(var(--c-panel-3));
     color: rgb(var(--c-ink));
   }
@@ -227,6 +228,15 @@
   .icon-btn[data-active='true'] {
     background: rgb(var(--c-accent));
     color: rgb(var(--c-on-accent));
+  }
+  /* Conmutadores discretos: su estado se ve en el propio icono, no en un fondo de color. */
+  .icon-btn.quiet[aria-pressed='true'] {
+    background: transparent;
+    color: rgb(var(--c-ink-2));
+  }
+  .icon-btn.quiet[aria-pressed='true']:hover {
+    background: rgb(var(--c-panel-3));
+    color: rgb(var(--c-ink));
   }
   .field {
     width: 100%;
@@ -265,7 +275,7 @@
     font-size: 0.8125rem;
     white-space: nowrap;
   }
-  .chip:hover:not(:disabled) {
+  .chip:hover:not(:disabled):not([aria-pressed='true']) {
     background: rgb(var(--c-panel-3));
   }
   .chip[aria-pressed='true'] {

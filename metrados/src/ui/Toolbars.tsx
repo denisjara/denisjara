@@ -166,7 +166,8 @@ export function OptionsBar() {
             className="chip h-9 shrink-0 rounded-md"
             content={
               <>
-                {regionGap > 0 ? `Cierra vanos ≤ ${fmt(regionGap, 2)} m` : 'Sin cerrar vanos'}
+                <span className="max-sm:hidden">{regionGap > 0 ? `Cierra vanos ≤ ${fmt(regionGap, 2)} m` : 'Sin cerrar vanos'}</span>
+                <span className="sm:hidden">{regionGap > 0 ? `Vanos ≤ ${fmt(regionGap, 2)} m` : 'Sin vanos'}</span>
                 <ChevronDown size={14} className="text-ink-3" />
               </>
             }
@@ -197,7 +198,7 @@ export function OptionsBar() {
             className={cx('chip h-9 shrink-0 rounded-md', regionMinWidth > 0 && '!border-accent/60 !bg-accent-soft !text-accent-text')}
             content={
               <>
-                {regionMinWidth > 0 ? `Líneas ≥ ${fmt(regionMinWidth, 2)} pt` : 'Todas las líneas'}
+                {regionMinWidth > 0 ? `Líneas ≥ ${fmt(regionMinWidth, 2)} pt` : <><span className="max-sm:hidden">Todas las líneas</span><span className="sm:hidden">Líneas</span></>}
                 <ChevronDown size={14} className="text-ink-3" />
               </>
             }
@@ -313,9 +314,10 @@ export function OptionsBar() {
         )}
         <button
           type="button"
-          className="icon-btn h-9 w-9 shrink-0"
+          className="icon-btn quiet h-9 w-9 shrink-0"
           title={showLabels ? 'Ocultar las medidas sobre el plano' : 'Mostrar las medidas sobre el plano'}
-          aria-pressed={false}
+          aria-label="Medidas sobre el plano"
+          aria-pressed={showLabels}
           onClick={() => store.update((p) => ({ ...p, settings: { ...p.settings, showLabels: !p.settings.showLabels } }), { undo: false })}
         >
           <Tag size={17} className={showLabels ? 'text-accent-text' : 'opacity-50'} />

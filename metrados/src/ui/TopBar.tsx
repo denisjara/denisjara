@@ -133,7 +133,7 @@ export function TopBar() {
           </>
         )}
       </Menu>
-      <button type="button" className="icon-btn shrink-0" aria-pressed={false} onClick={() => store.setUi({ panelOpen: !panelOpen })} title={panelOpen ? 'Ocultar el panel' : 'Mostrar el panel'} aria-label={panelOpen ? 'Ocultar el panel' : 'Mostrar el panel'}>
+      <button type="button" className="icon-btn shrink-0" aria-expanded={panelOpen} onClick={() => store.setUi({ panelOpen: !panelOpen })} title={panelOpen ? 'Ocultar el panel' : 'Mostrar el panel'} aria-label={panelOpen ? 'Ocultar el panel' : 'Mostrar el panel'}>
         {panelOpen ? <PanelRightClose size={19} /> : <PanelRightOpen size={19} />}
       </button>
     </header>
