@@ -137,6 +137,14 @@ jobs:
         timeout-minutes: 10
         run: npm run build
 
+      # Recorre la app compilada con el Chrome del runner: medir con clics imprecisos, teclear longitudes,
+      # contar, deshacer, hoja de metrados, Excel y guardado. Informativa hasta tener historial de que es
+      # estable en el runner (los tiempos de espera son los de una máquina de escritorio).
+      - name: Prueba en navegador (informativa)
+        timeout-minutes: 10
+        continue-on-error: true
+        run: npm run test:e2e
+
       - name: Generar versión portátil (un solo archivo)
         timeout-minutes: 10
         run: npm run build:standalone

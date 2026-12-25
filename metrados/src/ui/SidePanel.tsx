@@ -334,7 +334,8 @@ function useGroups(rt: SheetRuntime | null): { layers: Group[]; styles: Group[];
           key: `s${i}`,
           label: s.stroke ? `Línea ${fmt(s.width, 2)} pt` : 'Relleno',
           color: s.color,
-          detail: `${fmt(s.paths, 0)} trazos`,
+          // (el color en cifras: dos plumas del mismo grosor, negro y gris oscuro, no se distinguen a simple vista)
+          detail: `${fmt(s.paths, 0)} trazos · ${s.color}`,
           count: s.paths,
           parts: collectPdf(rt, (p) => v.pathStyle[p] === i),
         }),

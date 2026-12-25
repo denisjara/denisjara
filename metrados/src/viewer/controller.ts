@@ -292,6 +292,13 @@ export class ViewerController {
       return;
     }
     const partidas = new Map<string, Partida>(project.partidas.map((p) => [p.id, p]));
+    const draft = this.draftView(sheet, partidas.get(ui.activePartidaId ?? ''));
+    const region = this.tool === 'region' && this.region ? { outer: this.region.outer, holes: ui.regionIslands ? this.region.holes : [], label: [this.fmtArea(this.region.area), `Perímetro ${this.fmtLen(this.region.perimeter)}`] } : null;
+    // Lo que se lee junto al cursor y el punto enganchado, a la vista de las pruebas automáticas (igual que data-view).
+    const hud = (region?.label ?? draft?.hud ?? []).join(' | ');
+    if (this.host.dataset.hud !== hud) this.host.dataset.hud = hud;
+    const snapText = this.snap ? `${this.snap.kind} ${this.snap.x} ${this.snap.y} ${(this.snapInfo?.index ?? 0) + 1}/${this.snapInfo?.count ?? 1}` : '';
+    if (this.host.dataset.snap !== snapText) this.host.dataset.snap = snapText;
     drawOverlay(this.octx, {
       view: this.view,
       dpr: this.dpr,
@@ -306,11 +313,11 @@ export class ViewerController {
       decimals: project.settings.decimals,
       unitName: sheet.kind === 'pdf' ? 'pt' : sheet.kind === 'image' ? 'px' : 'u',
       colors: this.colors,
-      draft: this.draftView(sheet, partidas.get(ui.activePartidaId ?? '')),
+      draft,
       snap: this.snap ? { ...this.snap, index: this.snapInfo?.index ?? 0, count: this.snapInfo?.count ?? 1 } : null,
       activeVertex: this.activeVertex,
       pick: this.tool === 'pick' ? (this.pick?.shape ?? null) : this.preview,
-      region: this.tool === 'region' && this.region ? { outer: this.region.outer, holes: ui.regionIslands ? this.region.holes : [], label: [this.fmtArea(this.region.area), `Perímetro ${this.fmtLen(this.region.perimeter)}`] } : null,
+      region,
       typed: this.typed,
       cursorScreen: this.cursorScreen,
       marks: this.marks,

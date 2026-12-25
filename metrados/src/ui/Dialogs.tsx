@@ -153,6 +153,19 @@ function ScaleDialog({ d }: { d: Extract<Dialog, { type: 'scale' }> }) {
           <p className="num mt-3 rounded-md bg-panel-2 px-2.5 py-2">
             Con esta unidad el dibujo mide <b>{fmt((sheet.w - 2 * margin) * UNIT_TO_M[unit], 2)} × {fmt((sheet.h - 2 * margin) * UNIT_TO_M[unit], 2)} m</b>. ¿Tiene sentido para tu plano?
           </p>
+          {(() => {
+            // Una edificación (con sus cotas y su membrete) mide entre unos metros y unos kilómetros.
+            const size = (Math.max(sheet.w, sheet.h) - 2 * margin) * UNIT_TO_M[unit];
+            if (size >= 2.5 && size <= 5000) return null;
+            return (
+              <p className="mt-2 flex items-start gap-1.5 rounded-md bg-warn-soft px-2.5 py-2 text-2xs text-warn">
+                <TriangleAlert size={14} className="mt-px shrink-0" />
+                <span>
+                  {size < 2.5 ? 'Ese tamaño es demasiado pequeño para un plano de obra' : 'Ese tamaño es demasiado grande para un plano de obra'}: lo más probable es que el dibujo esté en otra unidad{declared ? ', aunque el archivo declare esta' : ''}. Prueba las demás o usa «Calibrar con una cota».
+                </span>
+              </p>
+            );
+          })()}
           <p className="mt-2 text-2xs text-ink-3">
             {declared ? `El archivo declara ${UNIT_LABEL[declared]}.` : guessed ? `El archivo no declara su unidad; por el tamaño del dibujo parecen ${UNIT_LABEL[guessed]}.` : ''} Muchos planos se dibujan en metros aunque la plantilla diga milímetros: ante la duda, mide una cota con la Regla.
           </p>
@@ -617,6 +630,7 @@ const SHORTCUTS: [string, string][] = [
   ['Retroceso', 'Quitar el último punto'],
   ['Esc', 'Cancelar'],
   ['Mayús', 'Ortogonal (horizontal o vertical)'],
+  ['Tab', 'Otro punto de enganche de los que hay bajo el cursor'],
   ['0-9 + Intro', 'Tramo de longitud exacta'],
   ['D', 'Descuento sí/no'],
   ['S', 'Enganche sí/no'],
@@ -652,7 +666,7 @@ function HelpDialog() {
               <b className="text-ink">DXF</b>: se leen las coordenadas del dibujo tal cual, con precisión doble. Longitudes y áreas (rectas, arcos y curvas) se calculan con fórmula, no con aproximaciones.
             </li>
             <li>
-              <b className="text-ink">PDF vectorial</b>: se leen los vértices que el PDF contiene; el enganche coloca cada punto exactamente sobre ellos. El límite es el del propio archivo: un PDF de CAD suele guardar las coordenadas con una resolución en torno a 0.02 mm de papel (±1 mm reales a escala 1:50).
+              <b className="text-ink">PDF vectorial</b>: se leen los vértices que el PDF contiene; el enganche coloca cada punto exactamente sobre ellos. El límite es el del propio archivo: un PDF impreso desde CAD guarda sus coordenadas en una rejilla (a 600 ppp, pasos de 0.04 mm de papel: 2 mm de obra a escala 1:50). La pestaña Láminas te dice la de cada plano.
             </li>
             <li>
               <b className="text-ink">Escaneos y fotos</b>: no hay vértices que leer; la precisión depende de la imagen y de dónde hagas clic. Calibra con la cota más larga que tengas y trabaja con mucho zoom.
@@ -672,10 +686,13 @@ function HelpDialog() {
               <b className="text-ink">Tomar trazo (T)</b>: clic sobre una línea, polilínea o contorno del plano y se mide tal como está dibujado.
             </li>
             <li>
-              <b className="text-ink">Área automática (B)</b>: mueve el cursor dentro de un ambiente cerrado; se resalta su contorno y un clic lo mide. Si las puertas o el mobiliario lo cortan, oculta esas capas en Láminas.
+              <b className="text-ink">Área automática (B)</b>: mueve el cursor dentro de un ambiente; se resalta su contorno con el área y un clic lo mide. Mide lo que está dibujado: si las puertas, las cotas o los muebles lo cortan, oculta esas capas en Láminas o, en un PDF sin capas, deja solo las líneas gruesas (barra de arriba). Comprueba siempre lo resaltado antes de aceptar; si no cierra, dibuja el contorno con Área.
             </li>
             <li>
-              <b className="text-ink">Pestaña Lectura</b>: mide todo lo de una capa o de un color, cuenta bloques de un DXF o las veces que aparece un rótulo (P-1, V-2…).
+              <b className="text-ink">Pestaña Lectura</b>: mide todo lo de una capa o de un color, cuenta bloques de un DXF o las veces que aparece un rótulo (P-1, V-2…). Un muro dibujado con sus dos caras suma las dos.
+            </li>
+            <li>
+              <b className="text-ink">Plano de sustento</b>: en el menú, «Guardar la lámina con sus mediciones» crea una imagen del plano con todo lo medido y su leyenda, para acompañar la hoja.
             </li>
           </ul>
           <h3 className="rotulo mt-5">Atajos de teclado</h3>
