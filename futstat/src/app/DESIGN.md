@@ -115,6 +115,8 @@ cabeceras de micro-métricas.
 
 - Shell: barra lateral fija ≥1024px (`lg`), contenido `max-w-page` (1360px) con `px-4 sm:px-6`.
   En móvil, cabecera de 56px + barra inferior (el `main` ya reserva su alto).
+  Menú en `layout/nav.ts`: `MAIN_NAV` (barra lateral y cajón) y `BOTTOM_NAV` (6 huecos de la barra inferior: Inicio, Hoy,
+  6+, Comb. 6, Partidos, Confianza; las entradas con `drawerOnly` —Jugadores, Valor, Modelo, Aprendizaje— solo salen en el cajón).
 - Página: `<div className="space-y-6">` (o `space-y-10` en páginas largas con Sections).
 - Rejillas: tarjetas de partido `grid gap-4 md:grid-cols-2 2xl:grid-cols-3`; dos columnas de
   contenido `grid gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]`; KPIs `grid grid-cols-2 lg:grid-cols-4 gap-3`.
@@ -162,6 +164,138 @@ cabeceras de micro-métricas.
 - **`ValuePickChip`** `{ pick: ValuePick, showKelly? }` — "⚡ Local @ 2,10 +6,2%".
 - **`ConfidenceMeter`** `{ value, showLabel? }` — 5 barras + Alta/Media/Baja. **`Meter`** `{ value, color?, height?, label? }`.
 
+### Alta confianza (`Confidence.tsx`, utilidades puras en `lib/confidence.ts`)
+- Solo existe el nivel **oro** (desde el 18 nov 2026): la UI no muestra niveles; los picks `plata` de ficheros antiguos
+  se descartan en `sanitize.ts`. **`TierBadge`** queda por compatibilidad (no pinta nada con `plata`).
+- **`RateCI`** `{ rate, n, hits?, lo?, hi?, showHits? }` — acierto + `n = …` + intervalo de Wilson al 90 % (lo calcula
+  con `wilson90(hits, n)` si falta). Con `n < 50` (`OOS_MIN_N`) no da acierto propio: «Muestra pequeña (n = …)».
+  **Ningún acierto de alta confianza se muestra sin su n y su intervalo.** `ciText(lo, hi)` → "88,8–90,7%".
+- **`SafePickChip`** `{ pick }` — chip discreto de `MatchCard` (`prediction.safe`): 🛡 selección + prob.; ⚠ sin validación.
+- **`OutOfSampleNote`** `{ pick }` — validación de su regla en el walk-forward: "Fuera de muestra 89% (n = 1.521 · 87–90%)",
+  «muestra pequeña (n = 36)» o aviso.
+- **`ResultMark`** `{ result }` — ✓ acierto · ✗ fallo · = nulo.
+- **`ConfidenceRow`** `{ match, picks, showComp?, when?, settled?, showOdds? }` — fila de lista con los 1–2 pronósticos de un
+  partido (selección, mercado, validación, prob., cuota justa, cuota de mercado; ✓/✗ si `settled`). Agrupa antes con
+  **`groupByMatch(items)`**. **`outOfSample(pick)`** → `'ok' | 'pequena' | 'bajo' | 'sin-validar'`.
+- Textos obligatorios junto a estos pronósticos: son «selecciones muy probables con cuota baja», no una ventaja frente a
+  la casa; junto al acierto, la línea base sin modelo (`track.baseline`), la tasa base / lift y la cuota justa media; +18.
+
+### Pronósticos del día (`Daily.tsx`, utilidades puras en `lib/daily.ts`; página `/hoy` en `pages/DailyPage.tsx` + `pages/daily/parts.tsx`)
+- Datos: `useDaily()` → `daily.json` (`DailyFile`: `days[]` con `matches`, `top`, `combos`, `counts`; `categories`; `track`) y
+  `home.daily` (avance de Inicio). `sanitize.ts` deja pasar solo categorías de la lista blanca (`DAILY_CATEGORIES`), descarta
+  combinadas con alguna pata inválida o con una probabilidad mayor que la de una pata, y acota listas y textos.
+- **`CategoryBadge`** `{ category, label? }` — insignia neutra con icono (`CATEGORY_ICON`): resultado, goles, tiros, córners,
+  tarjetas, faltas, jugadores. Nunca un color por categoría.
+- **`DailyTopRow`** `{ match, pick, rank?, now, day?, categoryLabel? }` — fila del «Top del día» (partido, competición, hora local ·
+  categoría · mercado → selección · récord fuera de muestra · frase · prob./justa/mercado). Enlaza al partido.
+- **`DailyRecordNote`** `{ pick }` — récord fuera de muestra de la regla del pick (`pickRecord`: walk-forward y, si falta, holdout
+  de la familia) con n e intervalo; n < 50 ⇒ «muestra pequeña». **`DailyLiftNote`** `{ pick }` — mejora sobre su tasa base
+  (`pick.lift`, en pp); si no mejora, avisa. **`PlayerVoidNote`** — «si no juega, la apuesta suele anularse» (props de jugador).
+- **`DailyKickoff`** `{ match, now, day? }` — hora local o estado («● 67'», «Final», «Empezado»). **`DailyOdds`** / **`DailyNum`**.
+- De la página (no exportados en `components`): `DailyMatchCard` (valores esperados `ExpectedStrip`, picks por categoría, lectura
+  del partido; `defaultOpen={false}` en móvil la pliega a una línea por pick), `ComboCard` + `ComboWarning` (cada pata baja la
+  probabilidad), `FeaturedCompetition` («Hoy juega la UEFA Champions League · N partidos»), `HowToRead`.
+- Filtros de `/hoy` sincronizados con la URL: `?dia=YYYY-MM-DD&comp=<compId>&cat=<categoría>`; se aplican al top (`dailyTop`) y a
+  las tarjetas (`filterDailyMatches`). Competiciones ordenadas con `groupDailyByCompetition` (Champions primero).
+- Avisos de contraste: los textos de aviso van en `ink-2` con el icono en `warn` (el token `warn` no llega a AA como texto
+  pequeño en tema claro). Los partidos ya empezados no se atenúan con opacidad: se marcan con su estado.
+
+### Cuota alta 6+ (`Longshot.tsx`, utilidades puras en `lib/longshots.ts`; página `/cuota-alta` en `pages/LongshotsPage.tsx` + `pages/longshots/parts.tsx`)
+- Datos: `useLongshots()` → `longshots.json` (`LongshotFile`: `minOdds`, `days[]` con `bets`, `track.byKind` y `track.calibration`) y
+  `home.longshot` (avance de Inicio, solo si hay `best`). `sanitize.ts`: tipos en lista blanca (uno desconocido se deduce del nº de
+  patas: 2+ → combinada, 1 → otro), apuesta descartada entera si una pata no es válida o repite partido, prob. total ≤ la de su pata
+  menos probable, cuota de la casa total solo si todas las patas la tienen, `fairOdds`/`displayOdds`/`ev`/`oneIn` recalculados si no
+  cuadran, apuestas por debajo de `minOdds` fuera, máx. 8 por tipo y 24 por día, ROI siempre = beneficio / apostado.
+- **Aviso obligatorio y no ocultable** (`LongshotWarning`, `longshotWarningText(minOdds)`): «Con cuota 6 o más, la mayoría de estas
+  apuestas pierden: aciertan 1 de cada 6 o menos. Solo ganarías a la larga si la probabilidad real es mayor que la que paga la casa.»
+  En la página va con `TrackSentence` (historial real: apuestas, aciertos, %, ROI con cuotas de cierre y su n); en Inicio, `compact`.
+- **`LongshotKindBadge`** `{ kind }` — insignia neutra con icono (`LONGSHOT_KIND_ICON`), nunca un color por tipo.
+- **`LongshotEv`** `{ bet, detail? }` — valor esperado SIEMPRE con signo e icono: ⚡ `text-pos` + borde `accent-text` si es positivo,
+  ↘ `text-neg` si no; sin cuota de la casa, «Compárala con tu casa: necesitas al menos <cuota justa>».
+- **`LongshotLegRow`** `{ leg, index?, now, day?, settled?, showResult? }` — pata: partido, competición, hora local (`LegKickoff`),
+  mercado → selección, Prob./Justa/Casa («—» sin cuota) y ✓/✗ de la pata en combinadas. Enlaza al partido (`legHref`).
+- Página: `LongshotCard` (cuota total grande = `displayOdds`; prob. total y «1 de cada N»; producto de las patas; EV; frase `reason`;
+  aviso de goleador «si no juega, la apuesta suele anularse»; calculadora «si apuestas 10 €, ganarías X si acierta» con
+  X = importe·(cuota − 1) y cuánto se pierde si falla), `TrackBlock` (tabla por tipo con acierto + n + Wilson, esperado, ROI de cierre,
+  peor racha; tipos excluidos marcados «No se publica» con su motivo; `CalibrationPlot` con `max` = `calibrationDomain(bins)` para la
+  banda baja), `BeforeBetting`. Filtros en la URL: `?dia=YYYY-MM-DD&tipo=combinadas|sorpresas|marcador|goleador|otras`. Las apuestas ya
+  empezadas o resueltas van al final (`playableFirst`). El resumen del historial suma cuentas (`longshotSummary`), nunca promedia %.
+- Nunca prometer ganancias: nada de «apuesta segura», «gana»; el importe de la calculadora es un ejemplo, no una recomendación.
+
+### Combinada 6 (`Combo6.tsx`, utilidades puras en `lib/combo6.ts`; página `/combinada-6` en `pages/Combo6Page.tsx` + `pages/combo6/parts.tsx`)
+- Datos: `useCombo6()` → `combo6.json` (`Combo6File`: `days[]` con `main`, `byCompetition`, `reason`, `counts`; `rule`; `history`; `note`) y
+  `home.combo6` (avance de Inicio). Las cifras de una combinada se recalculan SIEMPRE con sus patas (`combo6Totals`).
+- **`Combo6CategoryBadge`** `{ category }` — insignia neutra con icono (`COMBO6_CATEGORY_ICON`). **`Combo6LegRow`** `{ leg, index?, now, day?, settled?, hideReason? }`
+  — hora local + competición, escudos, categoría → selección, explicación y Prob./Justa/Casa; la cuota estimada lleva SIEMPRE «≈» y «estimada».
+  **`Combo6Callout`** `{ text? }` — enlace destacado a `/combinada-6` (en `/cuota-alta` y `/hoy`).
+- De la página: `ComboTicket` (boleto: patas por hora | matriz con «Cuota en la casa ≈ X», probabilidad real y «1 de cada N», cuota justa, EV,
+  escalera de probabilidad acumulada y `CopyLegsButton`), `HistoryBlock` (acierto con Wilson frente a esperado, categorías —con n < 50 no se
+  califica la diferencia—, últimas 14 con ✓/✗ por pata), `HowItsBuilt` (`<details>` con la regla), `Combo6Warning` (aviso fijo, +18).
+- Copiar: `lib/clipboard.ts` `copyText()` (Clipboard API → `execCommand('copy')` → `false`); si falla, la UI muestra el texto seleccionado
+  para copiarlo a mano. Funciona sin red (standalone `file://`). Texto: `combo6CopyText(combo, { timeOf, title })`.
+- `?dia=YYYY-MM-DD` elige el día (hoy + 3); en el móvil está en la barra inferior («Comb. 6»).
+
+### Aprendizaje (`pages/LearningPage.tsx` + `pages/learning/parts.tsx`; utilidades puras en `lib/learning.ts`)
+- Datos: `useLearning()` → `learning.json` (`LearningFile`) y `home.learning` (avance «¿Mejora el modelo?» al final de Inicio).
+  Enlaces desde el menú (cajón, tras Modelo) y desde la cabecera y los parámetros de `/modelo`.
+- **Dos series que nunca se mezclan**: «En vivo» (`SeriesTag kind="en-vivo"`, candado, borde `accent-text`) y «Reconstruido»
+  (`SeriesTag kind="reconstruido"`, bloque con borde discontinuo). Cualquier cifra del registro en vivo va con su n.
+- Cabecera de estado (`StatusHero`): UNA frase honesta (`learningHeadline`: últimas 4 semanas, acierto, modelo vs mercado en los
+  MISMOS partidos con cuota, Brier y tendencia; sin liquidados lo dice; si entra la semana en curso, lo dice) + marcador
+  Modelo/Mercado + `VerdictChip` por tendencia. Nunca se afirma «mejora» sin el veredicto del fichero (que la app ya degrada a
+  «sin datos» si su intervalo no lo respalda). Cifras con un `Stat` local (como `MiniStat`, pero la etiqueta y la nota se
+  parten en líneas en lugar de cortarse con «…» en móviles de 360–390 px).
+- Recuentos del registro: «liquidadas · pendientes · anuladas» (`liveCountsText`; «anuladas» solo si `live.voided > 0`, y
+  nunca se suman a las pendientes) con una línea que explica qué es una anulada (`VOIDED_NOTE`: aplazado, cancelado, jugado en
+  otra fecha u hora, actualizada con el partido ya empezado, o sin resultado 7 días después; no cuenta en ninguna
+  métrica).
+- Semanas: la semana con `partial: true` es «en curso» (solo cuenta los partidos ya jugados). Solo puede serlo la más
+  reciente y solo si no había terminado en `generatedAt`: en cualquier otra, la app descarta `partial` al normalizar. Una
+  semana en curso o con menos de `MIN_WEEK_N` (30) partidos en esa serie es poco fiable (`isFaintWeek`, `weekNote`): en los
+  gráficos es un punto hueco (`LinePoint.faint`), fuera de la línea y sin fijar la escala, con una nota bajo el gráfico; en
+  la tabla semanal lleva «en curso» / «pocos partidos», y su nota dice «las dos» solo si explica los dos tipos.
+- Registro sin liquidados: «Guardadas» dice «aún sin registros» solo con 0 registros (`storedHint`); el bloque en vivo
+  dice cuántas esperan su resultado o, con 0 pendientes, «Ninguna predicción guardada espera su resultado» con las anuladas
+  (`liveWaitingText`), nunca «Hay 0 predicciones…».
+- Ajustes automáticos: línea de tiempo de rondas (más reciente arriba; la página recibe las últimas 12), resumen de cada ronda
+  con `roundSummary` (MISMA redacción que `roundSummaryText` del pipeline y la portada), pruebas agrupadas por parámetro con
+  `DecisionBadge` (Adoptado ✓ `pos` · Rechazado ✗ neutro · Sin datos ◌ discontinuo) y la evidencia en español llano de
+  `challengerEvidence` (Δ en milésimas de error, semanas y partidos, intervalo del 95 %, confirmación en la última semana o el
+  motivo del rechazo en el orden de la regla). Una «adoptado» sin la evidencia que exige la regla (intervalo, confirmación o
+  efectos laterales) la app la degrada a «rechazado», para que la evidencia diga qué falla. Ids, etiquetas y objetivos
+  largos sin espacios se parten (`min-w-0 [overflow-wrap:anywhere]`) en vez de ensanchar la página en el móvil. Próxima revisión (`NextReview`: qué se probará; «como mucho se adopta un
+  cambio»). Parámetros activos vs de fábrica (`ParamsList`, «se revisa en el turno N de la rotación (de 0 a 3)»). En rondas e
+  historial, un parámetro que ya no está en el registro llega con su id como etiqueta.
+- La regla (`RuleList`, `<details>`): «La regla: pre-registrada el 3-dic-2026, con sus enmiendas fechadas»; lista
+  `tuning.rule` (que ya incluye las enmiendas) y debajo `RULE_AMENDMENTS` (Enmienda 1 y 2, cada una con su fecha y su motivo).
+  Si cambia la cabecera de `pipeline/learning/autotune.ts`, actualiza esta lista.
+- Ritmo de actualización (`CadenceStrip`): una marca por publicación, huecos de más de 3 h sombreados en `warn`, mediana y hueco
+  máximo. Eje con `cadenceAxis`: de la primera publicación (como mucho 7 días atrás) hasta ahora, con un tramo mínimo de 24 h
+  completado hacia atrás, así que «Ahora» queda siempre en el borde derecho. Una línea discontinua por medianoche; las
+  etiquetas de día (`cadenceDayLabels`) solo las que caben (a 360 px, una de cada dos; siempre la más reciente, que no se
+  sale por la derecha).
+- Bloque reconstruido: «Backtest de las últimas semanas» (`BacktestBlock`), siempre con `SeriesTag kind="reconstruido"`.
+- Fechas: los días «YYYY-MM-DD» (lunes de semana, día de partido) se muestran con `dayText` y se sitúan en el eje con
+  `dayKeyTime` (medianoche LOCAL, mismo día en cualquier zona horaria); los instantes ISO completos, con `shortDate`. Los
+  textos que llegan del pipeline (valores, descripciones, regla) pasan por `localizeDecimals`.
+- Saltos de página con botones (`scrollIntoView`), no con `#ancla` (HashRouter).
+
+### Factores del partido (`pages/match/FactorsPanel.tsx`, utilidades puras en `lib/factors.ts`)
+- Datos: `MatchFile.factors` normalizado por `normMatchFactors` (un apartado roto se omite). Panel `#factores` en la pestaña
+  Análisis (tras fuentes/λ), envuelto en `SafeBlock`; cada pieza (`Tile`) lleva además su propio `SafeBlock`.
+- Piezas: Árbitro (siempre: nombre, partidos previos, tarjetas/partido, «±x % tarjetas vs media de la liga» con `ratioDelta`,
+  etiqueta `refereeTone` — estricto ≥ +5 %, permisivo ≤ −5 %, si no normal — y medidor ±20 %; «Árbitro aún no publicado» si
+  falta), Eliminatoria (ida, global y `tieNeeds`: qué necesita cada equipo, sin valor doble de goles fuera), Bajas probables
+  (siempre; sancionado = «Fuera de las props»), Lo que se juega (estado + rango matemático mejor–peor), Forma reciente (xG
+  aproximado a favor/en contra + etiqueta), Local / visita (V-E-D y goles/partido), Jugadores en forma (índice 0–100).
+- **`UsageBadge`** `{ used }` — «Usado en el modelo» (icono Cpu + borde `accent-text`) o «Informativo» (borde discontinuo). Cada pieza
+  la lleva y un raíl izquierdo del mismo criterio (nunca solo color). Cabecera: `factorHighlights` (máx. 5 chips) y `factorUsage`.
+- Chips en tarjetas de partido: solo cuando `MatchSummary` traiga `factorFlags` (hoy no existe; `factorHighlights` ya da los textos).
+
+### Filtros
+- **`FilterChip`** `{ active, onClick, count?, disabled?, title? }` + **`ChipRow`** `{ label }` — chips con `aria-pressed` y recuento
+  (días, competiciones, categorías, tipos). Los usan `/hoy` y `/cuota-alta`.
+
 ### Forma y equipos
 - **`TeamCrest`** `{ team: {name, abbr?, logo?, color?}, size?=24, alt? }` — logo o iniciales sobre color del equipo.
 - **`FormChips`** `{ form: "WWDLW", max?=5, size?: 'xs'|'sm'|'md', label? }` — V/E/D con letra; último a la derecha subrayado.
@@ -176,8 +310,9 @@ cabeceras de micro-métricas.
 - **`StatCompareBar`** `{ label, home, away, format?: 'int'|'dec1'|'dec2'|'pct', better?: 'high'|'low', leagueAvg? }` —
   barra enfrentada; apila varias en `space-y-3`.
 - **`Sparkline`** `{ values, width?, height?, color?, area?, domain?, ariaLabel? }` — tendencia mínima.
-- **`LineChart`** `{ series: {id,label,points:{x,y}[],color?}[], height?, yFormat?, xFormat?, yDomain?, refLines?, area?, ariaLabel }`
-  — rejilla hairline, cruz + tooltip con todas las series, ←/→ con teclado, leyenda si ≥2 series. Para
+- **`LineChart`** `{ series: {id,label,points:{x,y,faint?}[],color?}[], height?, yFormat?, xFormat?, yDomain?, refLines?, area?, ariaLabel }`
+  — rejilla hairline, cruz + tooltip con todas las series, ←/→ con teclado, leyenda si ≥2 series. Un punto `faint` (muestra
+  pequeña o periodo sin terminar) se dibuja hueco, fuera de la línea y sin contar para la escala Y automática. Para
   Elo usa `yFormat={(v)=>num(v,0)}`; para probabilidades `yDomain={[0,1]}` y `yFormat={(v)=>pct(v)}`.
   **Un solo eje Y siempre** (nada de doble eje).
 - **`Heatmap`** `{ rows, cols, values[][], caption, format?, rowTitle?, colTitle?, max?, minLabel?, highlightMax?, cellSize?, describe?, rowLabelWidth? }`
@@ -211,7 +346,7 @@ cabeceras de micro-métricas.
 ## 7. Librería (`src/app/lib`)
 
 - **`data.ts`**: `useMeta()`, `useHome()`, `useCompetition(id)`, `useMatch(id)`, `useTeam(id)`, `usePlayers()`,
-  `useValue()`, `useModel()` → `{ data, error, loading, reload }`. `useCompetitionMeta(id)`,
+  `useValue()`, `useModel()`, `useConfidence()`, `useDaily()`, `useLongshots()` → `{ data, error, loading, reload }`. `useCompetitionMeta(id)`,
   `useCompetitions(ids)` (varias en paralelo, resultados parciales), `fetchJson(path)` con caché,
   `DataError` (`notFound`). Base: `BASE_URL + (VITE_DATA_DIR ?? 'data')`.
 - **`format.ts`**: `pct(p, d?)`, `num(x, d?)`, `int`, `compact`, `odds(o)`, `fairOddsFromProb(p)`, `xg`, `ev`,
@@ -263,7 +398,13 @@ Checklist antes de entregar una página: `npx tsc -p tsconfig.app.json --noEmit`
 
 `npm run data:mock` genera `public/mock-data/` (meta, home, competiciones `laliga`, `premier`, `seriea`,
 `brasileirao`, `saudi`, `champions`, `copadelrey`, 14 partidos con análisis completo — 2 en vivo, 2 terminados,
-el resto próximos —, 6 equipos, players, value, model). Las fechas son relativas al momento de generarlo
+el resto próximos; entre ellos una vuelta de Copa con árbitro y un sancionado en la ida, un partido de LaLiga sin árbitro
+publicado y con un sancionado, y uno del Brasileirão con un equipo sin nada en juego —, 6 equipos, players, value, model y confidence: pronósticos de alta confianza con el mismo generador
+de candidatos que producción y reglas de prueba con cifras realistas; y `daily.json` + `home.daily`: 4 días con partidos
+—Champions hoy y mañana, ligas después—, las 7 categorías, combinadas con y sin cuota de mercado, una categoría de muestra
+pequeña y picks que no mejoran su tasa base; y `longshots.json` + `home.longshot`: 4 días con combinadas con y sin cuota de la
+casa, sorpresas con EV + y −, marcadores, goleadores y «otras» excluidas por muestra pequeña, una apuesta ya resuelta y nulas en
+goleador). Las fechas son relativas al momento de generarlo
 (siempre hay partidos hoy/mañana/en vivo): regenera si lo usas otro día.
 Arranca con `VITE_DATA_DIR=mock-data npx vite --port <tu puerto> --strictPort`.
 

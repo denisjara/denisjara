@@ -21,6 +21,8 @@ import {
   shrink,
 } from '../../src/lib/models';
 import type { MatchRecord, TeamMatchStats } from '../types';
+import type { DispersionMode } from '../experiments/types';
+import { modelParam } from '../learning/overrides';
 
 export type StatKey = StatProjection['key'];
 
@@ -117,8 +119,12 @@ export const STAT_DEFS: StatDef[] = [
 
 export const STAT_DEF_BY_KEY = new Map(STAT_DEFS.map((d) => [d.key, d]));
 
-/** Partidos ficticios de prior para la contracción de las tasas de equipo. */
-export const PRIOR_N = 6;
+/**
+ * Partidos ficticios de prior para la contracción de las tasas de equipo. 40 desde el 22-nov-2026 (antes 6, demasiado
+ * débil): Brier medio de córners (8,5/9,5/10,5) y tarjetas (3,5/4,5) en la ventana de ajuste −0,0042 y −0,0041, con
+ * córners mejor en las dos sub-ventanas y tarjetas en la segunda (agente «totals» + combinación; resultado a 90').
+ */
+export const PRIOR_N = 40;
 /** Partidos ficticios de prior para la media de la competición (hacia los valores por defecto). */
 export const LEAGUE_PRIOR_N = 20;
 /** Vida media (días) de la ponderación temporal de los partidos. */
@@ -158,9 +164,28 @@ export interface StatContext {
   league: Record<StatKey, LeagueStatAvg>;
   /** dispersión NB por equipo y partido (Infinity = Poisson) */
   dispersion: Record<StatKey, number>;
+  /** dispersión propia de cada equipo (solo con la opción dispersion: 'team' del banco de pruebas) */
+  teamDispersion?: Map<string, Partial<Record<StatKey, number>>>;
   teams: Map<string, Partial<Record<StatKey, TeamStatProfile>>>;
   priorN: number;
 }
+
+/** Opciones del contexto de estadísticas (banco de pruebas); por defecto, producción. */
+export interface StatContextOptions {
+  /** partidos ficticios de la contracción de las tasas de equipo (PRIOR_N) */
+  priorN?: number;
+  /** vida media de la ponderación temporal (HALF_LIFE_DAYS) */
+  halfLifeDays?: number;
+  /** partidos ficticios de la media de la competición (LEAGUE_PRIOR_N) */
+  leaguePriorN?: number;
+  /** método de la dispersión NB (por defecto 'pooled', el de producción) */
+  dispersion?: DispersionMode;
+  /** solo estas estadísticas (por defecto todas) */
+  keys?: StatKey[];
+}
+
+/** Observaciones ficticias (a la dispersión común) de la dispersión por equipo. */
+const TEAM_DISPERSION_PRIOR_N = 20;
 
 const DAY_MS = 86_400_000;
 
@@ -193,7 +218,11 @@ function usable(m: MatchRecord): boolean {
  * @param matches temporada actual de la competición + últimos partidos de cada equipo en otras competiciones
  *                (los no terminados o sin estadísticas se ignoran; duplicados por id también).
  */
-export function buildStatContext(matches: MatchRecord[], compId: string): StatContext {
+export function buildStatContext(matches: MatchRecord[], compId: string, opts: StatContextOptions = {}): StatContext {
+  const halfLife = opts.halfLifeDays ?? modelParam('stats.halfLifeDays', HALF_LIFE_DAYS);
+  const leaguePriorN = opts.leaguePriorN ?? modelParam('stats.leaguePriorN', LEAGUE_PRIOR_N);
+  const defs = opts.keys ? STAT_DEFS.filter((d) => opts.keys!.includes(d.key)) : STAT_DEFS;
+  const mode: DispersionMode = opts.dispersion ?? 'pooled';
   const seen = new Set<string>();
   const ms: MatchRecord[] = [];
   for (const m of matches) {
@@ -205,14 +234,14 @@ export function buildStatContext(matches: MatchRecord[], compId: string): StatCo
   const weightOf = (m: MatchRecord) => {
     const t = Date.parse(m.date);
     const age = Number.isFinite(t) && latest > 0 ? Math.max(0, (latest - t) / DAY_MS) : 0;
-    return Math.pow(0.5, age / HALF_LIFE_DAYS);
+    return Math.pow(0.5, age / halfLife);
   };
 
   const league = {} as Record<StatKey, LeagueStatAvg>;
   const dispersion = {} as Record<StatKey, number>;
   const teams = new Map<string, Partial<Record<StatKey, TeamStatProfile>>>();
 
-  for (const def of STAT_DEFS) {
+  for (const def of defs) {
     // ---- medias por competición y lado
     const perComp = new Map<string, { h: number; a: number; n: number }>();
     let gh = 0;
@@ -249,8 +278,8 @@ export function buildStatContext(matches: MatchRecord[], compId: string): StatCo
       la = def.defaultAway;
       ln = 0;
     }
-    lh = shrink(lh, ln, def.defaultHome, LEAGUE_PRIOR_N);
-    la = shrink(la, ln, def.defaultAway, LEAGUE_PRIOR_N);
+    lh = shrink(lh, ln, def.defaultHome, leaguePriorN);
+    la = shrink(la, ln, def.defaultAway, leaguePriorN);
     league[def.key] = { home: lh, away: la, n: own?.n ?? 0 };
 
     const normFor = (cId: string): { h: number; a: number } => {
@@ -295,12 +324,16 @@ export function buildStatContext(matches: MatchRecord[], compId: string): StatCo
     dispersion[def.key] = Infinity;
   }
 
-  const ctx: StatContext = { compId, league, dispersion, teams, priorN: PRIOR_N };
+  const ctx: StatContext = { compId, league, dispersion, teams, priorN: opts.priorN ?? modelParam('stats.priorN', PRIOR_N) };
 
   // ---- dispersión NB por método de momentos sobre los residuos del modelo (partidos de la competición o todos)
-  for (const def of STAT_DEFS) {
+  for (const def of defs) {
+    if (mode === 'poisson' || typeof mode === 'number') {
+      dispersion[def.key] = mode === 'poisson' ? Infinity : mode;
+      continue;
+    }
     const own = ms.filter((m) => m.compId === compId);
-    const pool = own.length >= MIN_COMP_MATCHES ? own : ms;
+    const pool = mode === 'global' ? ms : own.length >= MIN_COMP_MATCHES ? own : ms;
     let smu2 = 0;
     let sex = 0;
     let n = 0;
@@ -324,8 +357,44 @@ export function buildStatContext(matches: MatchRecord[], compId: string): StatCo
     } else {
       dispersion[def.key] = Infinity;
     }
+    if (mode === 'team') teamDispersions(ctx, def, ms, n > 0 ? smu2 / n : 0);
   }
   return ctx;
+}
+
+/**
+ * Dispersión NB propia de cada equipo (su recuento a favor) por método de momentos, contraída hacia la común con
+ * TEAM_DISPERSION_PRIOR_N observaciones ficticias de media μ² = `meanMu2`.
+ */
+function teamDispersions(ctx: StatContext, def: StatDef, ms: MatchRecord[], meanMu2: number): void {
+  const acc = new Map<string, { smu2: number; sex: number }>();
+  for (const m of ms) {
+    const h = def.read(m.stats!.home);
+    const a = def.read(m.stats!.away);
+    if (h === undefined || a === undefined) continue;
+    const e = expectedPair(ctx, def.key, m.home.id, m.away.id);
+    for (const [team, x, mu] of [
+      [m.home.id, h, e.home],
+      [m.away.id, a, e.away],
+    ] as const) {
+      const t = acc.get(team) ?? { smu2: 0, sex: 0 };
+      t.smu2 += mu * mu;
+      t.sex += (x - mu) * (x - mu) - mu;
+      acc.set(team, t);
+    }
+  }
+  const r0 = ctx.dispersion[def.key];
+  const prior2 = TEAM_DISPERSION_PRIOR_N * meanMu2;
+  const priorEx = Number.isFinite(r0) && r0 > 0 ? prior2 / r0 : 0;
+  const out = (ctx.teamDispersion ??= new Map());
+  for (const [team, t] of acc) {
+    const num = t.smu2 + prior2;
+    const den = t.sex + priorEx;
+    const r = den > 0 && num > 0 ? num / den : Infinity;
+    const rec = out.get(team) ?? {};
+    rec[def.key] = !Number.isFinite(r) || r > 500 ? Infinity : Math.max(1.5, r);
+    out.set(team, rec);
+  }
 }
 
 /** Valor esperado de la estadística para cada equipo. */
@@ -339,6 +408,26 @@ export function expectedPair(ctx: StatContext, key: StatKey, homeId: string, awa
   const forA = ratio(pa?.forAway, ratio(pa?.forAll, 1, pn), pn);
   const agA = ratio(pa?.agAway, ratio(pa?.agAll, 1, pn), pn);
   return { home: L.home * forH * agA, away: L.away * forA * agH };
+}
+
+/**
+ * Media esperada de un lado con contracción `forN` en el «a favor» del equipo y `agN` en el «en contra» del rival
+ * (expectedPair = forN = agN = ctx.priorN). La usan los factores del rival de las props (analytics/playerFactors.ts);
+ * undefined si la competición no tiene media de esa estadística.
+ */
+export function expectedSideMixed(ctx: StatContext, key: StatKey, homeId: string, awayId: string, side: 'home' | 'away', forN: number, agN: number): number | undefined {
+  const L = ctx.league[key];
+  if (!L) return undefined;
+  const ph = ctx.teams.get(homeId)?.[key];
+  const pa = ctx.teams.get(awayId)?.[key];
+  if (side === 'home') {
+    const forH = ratio(ph?.forHome, ratio(ph?.forAll, 1, forN), forN);
+    const agA = ratio(pa?.agAway, ratio(pa?.agAll, 1, agN), agN);
+    return L.home * forH * agA;
+  }
+  const forA = ratio(pa?.forAway, ratio(pa?.forAll, 1, forN), forN);
+  const agH = ratio(ph?.agHome, ratio(ph?.agAll, 1, agN), agN);
+  return L.away * forA * agH;
 }
 
 /** Recorta la distribución donde la cola acumulada es despreciable (la masa restante se pliega en el último índice). */
@@ -359,18 +448,51 @@ function trimDist(dist: number[], eps = 1e-4): number[] {
   return out;
 }
 
-/** Proyecciones de todas las estadísticas con datos para un partido. Equipos sin datos ⇒ media de la competición. */
-export function projectMatchStats(homeId: string, awayId: string, statCtx: StatContext): StatProjection[] {
-  const out: StatProjection[] = [];
-  for (const def of STAT_DEFS) {
+/** Estadísticas que projectMatchStats proyecta para un partido (con media de la competición o datos de algún equipo). */
+function projectedDefs(homeId: string, awayId: string, statCtx: StatContext): StatDef[] {
+  return STAT_DEFS.filter((def) => {
     const L = statCtx.league[def.key];
-    if (!L) continue;
+    if (!L) return false;
     const hasTeamData = (statCtx.teams.get(homeId)?.[def.key]?.n ?? 0) + (statCtx.teams.get(awayId)?.[def.key]?.n ?? 0) > 0;
-    if (L.n === 0 && !hasTeamData) continue; // sin ningún dato de esta estadística
+    return !(L.n === 0 && !hasTeamData); // sin ningún dato de esta estadística
+  });
+}
+
+/** Medias esperadas (expectedPair) de las estadísticas que se proyectarían para un partido (entrada de stats.adjust). */
+export function expectedPairs(homeId: string, awayId: string, statCtx: StatContext): Partial<Record<StatKey, { home: number; away: number }>> {
+  const out: Partial<Record<StatKey, { home: number; away: number }>> = {};
+  for (const def of projectedDefs(homeId, awayId, statCtx)) out[def.key] = expectedPair(statCtx, def.key, homeId, awayId);
+  return out;
+}
+
+/** Distribuciones (binomial negativa) de cada equipo de las estadísticas proyectadas, para quien las pida (banco). */
+export type TeamStatDists = Map<StatKey, { home: number[]; away: number[] }>;
+
+/**
+ * Proyecciones de todas las estadísticas con datos para un partido. Equipos sin datos ⇒ media de la competición.
+ * `mult`: multiplicadores por equipo de la media de cada estadística (gancho stats.adjust de las variantes; sin él,
+ * producción). `teamDists`: si se da, recibe la distribución de cada equipo (sin redondear).
+ */
+export function projectMatchStats(
+  homeId: string,
+  awayId: string,
+  statCtx: StatContext,
+  mult?: Partial<Record<StatKey, { home: number; away: number }>>,
+  teamDists?: TeamStatDists,
+): StatProjection[] {
+  const out: StatProjection[] = [];
+  for (const def of projectedDefs(homeId, awayId, statCtx)) {
+    const L = statCtx.league[def.key]!;
     const e = expectedPair(statCtx, def.key, homeId, awayId);
+    const f = mult?.[def.key];
+    if (f) {
+      e.home *= f.home;
+      e.away *= f.away;
+    }
     const r = statCtx.dispersion[def.key];
-    const hd = nbPmfArray(e.home, r, def.maxK);
-    const ad = nbPmfArray(e.away, r, def.maxK);
+    const hd = nbPmfArray(e.home, statCtx.teamDispersion?.get(homeId)?.[def.key] ?? r, def.maxK);
+    const ad = nbPmfArray(e.away, statCtx.teamDispersion?.get(awayId)?.[def.key] ?? r, def.maxK);
+    teamDists?.set(def.key, { home: hd, away: ad });
     const total = convolve(hd, ad, def.maxK * 2);
     const most = compareDists(hd, ad);
     out.push({

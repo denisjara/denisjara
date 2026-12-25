@@ -1,0 +1,313 @@
+# ---------------------------------------------------------------------------
+# FutStat Lab — latido horario
+#
+# Marca la cadencia de la actualización (futstat-daily.yml) sin depender de los
+# cron de GitHub, que en este repositorio casi no se entregan: unas 2 ejecuciones
+# programadas al día fuera cual fuera el cron (2 y 3-dic-2026), y ninguna en las
+# 2,5 h siguientes a poner uno cada 10 minutos.
+#
+# Un LATIDO es un único job (como mucho ~55 min de vigilancia) que repite:
+#   1. Lee generatedAt de data/meta.json en la web publicada (con un parámetro
+#      único para saltarse la caché de Pages).
+#   2. Lee las últimas ejecuciones de futstat-daily.yml (API REST de Actions).
+#   3. Si hay una en curso o en cola → espera (consulta cada 3 min). Si alguna lleva
+#      más de 180 min activa (atascada: una legítima no pasa de ~130 min), avisa con
+#      un error y el latido termina en ROJO (correo al dueño), sin lanzar otra.
+#      Si la web tiene menos de 60 min → duerme hasta que toque (como mucho 10 min
+#      seguidos) y vuelve a mirar. Si meta.json no se puede leer, cuenta desde la
+#      última ejecución creada (como mucho una por hora) y lo avisa.
+#      Si la última ejecución se creó hace menos de 30 min → espera a que se cumplan
+#      (separación mínima: un fallo rápido no se repite sin pausa).
+#      Si no → lanza futstat-daily.yml en main con origen=latido y deja de vigilar.
+#      Si la API no responde, no lanza nada a ciegas: espera y reintenta.
+#   4. Al terminar (salvo que lo hayan cancelado) se lanza a sí mismo para el
+#      siguiente latido y COMPRUEBA que aparece en Actions; si no puede (reintentos
+#      durante ~12 min), termina en rojo. Para reiniciar una cadena rota no hace falta
+#      el cron: cada ejecución de futstat-daily.yml (push, manual o programada) lanza un
+#      latido si no hay ninguno vivo (job latido); también el cron de respaldo (cada
+#      2 h, si GitHub lo entrega).
+# La espera exponencial tras compilaciones fallidas (30 min, 1 h, 2 h, 4 h, máx. 6 h)
+# la aplica una sola vez la puerta de futstat-daily.yml (job gate), que trata
+# origen=latido igual que una ejecución programada; el latido solo respeta la
+# separación mínima de 30 min.
+#
+# Una sola cadena viva: concurrencia futstat-heartbeat con cancel-in-progress, de modo
+# que un latido nuevo (el siguiente de la cadena, un push de este archivo, el cron de
+# respaldo o uno manual) sustituye al que estaba durmiendo. Para parar la cadena:
+# desactivar este workflow en la pestaña Actions.
+#
+# Coste: un runner ocupado casi todo el tiempo durmiendo (gratis en repositorios
+# públicos) y ~15 llamadas por hora a la API (el límite del token es de 1.000/h).
+#
+# Reglas de seguridad (las mismas que futstat-daily.yml):
+#   - Sin permisos por defecto; el job solo tiene actions: write (lanzar workflows y
+#     leer sus ejecuciones). Sin checkout, sin actions de terceros, sin secretos.
+#   - Nunca interpolar contextos ${{ ... }} dentro de `run:`: todo va por `env:`.
+# ---------------------------------------------------------------------------
+name: "FutStat Lab — latido horario"
+
+on:
+  # El latido anterior lanza el siguiente (workflow_dispatch con el GITHUB_TOKEN está
+  # permitido); también se puede lanzar a mano desde Actions ("Run workflow").
+  workflow_dispatch:
+  # Al publicar una versión nueva de este archivo, arranca (o reinicia) la cadena.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/futstat-heartbeat.yml'
+  # Respaldo: si la cadena se rompe (un fallo al lanzar el siguiente latido), la
+  # reinicia cuando GitHub entregue este cron. Si ya hay un latido vivo, lo sustituye.
+  schedule:
+    - cron: '41 */2 * * *'
+
+permissions: {}
+
+# En main, un único grupo: el latido nuevo cancela al que estaba durmiendo. Una ejecución
+# manual en otra rama (que no hace nada) usa un grupo propio para no cortar la cadena.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'futstat-heartbeat' || format('futstat-heartbeat-otra-rama-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  beat:
+    name: Latido
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    # Lanzar futstat-daily.yml y el siguiente latido, y leer las ejecuciones (incluido).
+    permissions:
+      actions: write
+    steps:
+      - name: Inicio del latido
+        run: echo "BEAT_START=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - name: Vigilar la web y lanzar la actualización cuando toque
+        id: watch
+        timeout-minutes: 60
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_OWNER: ${{ github.repository_owner }}
+          PAGES_REPO: ${{ github.event.repository.name }}
+          MAIN_WORKFLOW: futstat-daily.yml
+          DISPATCH_REF: main
+          # Antigüedad de la web (generatedAt) a partir de la cual se lanza la actualización.
+          TARGET_MINUTES: '60'
+          # Separación mínima desde que se creó la última ejecución de futstat-daily.yml.
+          MIN_SPACING_MINUTES: '30'
+          # Consulta mientras hay una ejecución en curso; sueño máximo seguido.
+          POLL_MINUTES: '3'
+          MAX_SLEEP_MINUTES: '10'
+          # Una ejecución activa desde hace más de esto está atascada (una legítima no pasa de ~130 min).
+          STUCK_MINUTES: '180'
+          # Duración máxima de la vigilancia de un latido (el job tiene 75 min: deja ~15 para
+          # lanzar y confirmar el siguiente latido).
+          LOOP_MINUTES: '55'
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          # En algunos eventos el payload no trae el repositorio: se usa GITHUB_REPOSITORY (dueño/nombre).
+          repo="${PAGES_REPO:-${GITHUB_REPOSITORY#*/}}"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          meta="$RUNNER_TEMP/latido-meta.json"
+          runs="$RUNNER_TEMP/latido-runs.json"
+          # Cancelación (un latido nuevo sustituye a este): sale enseguida, sin lanzar nada.
+          napper=""
+          trap 'if [ -n "$napper" ]; then kill "$napper" 2>/dev/null || true; fi; echo "Latido cancelado: no se lanza nada más."; exit 143' INT TERM
+          nap() {
+            sleep "$1" &
+            napper=$!
+            wait "$napper"
+            napper=""
+          }
+          start="$(date -u +%s)"
+          budget=$(( LOOP_MINUTES * 60 ))
+          result="sin-lanzar"
+          reason=""
+          checks=0
+          stuck=""
+          unreadable=""
+          while :; do
+            now="$(date -u +%s)"
+            checks=$((checks + 1))
+            rm -f "$meta" "$runs"
+            curl -fsSL --max-time 20 --retry 2 --retry-delay 3 -H 'Cache-Control: no-cache' \
+              -o "$meta" "https://${PAGES_OWNER}.github.io/${repo}/data/meta.json?latido=${now}" || rm -f "$meta"
+            curl -fsSL --max-time 20 --retry 2 --retry-delay 3 "${auth[@]}" \
+              -o "$runs" "$api/actions/workflows/$MAIN_WORKFLOW/runs?per_page=20" || rm -f "$runs"
+            # Decisión: "lanzar 0 <motivo>", "esperar <segundos> <motivo>" o "atascada <segundos> <motivo>".
+            decision="$(node -e '
+              const fs = require("fs");
+              const [metaFile, runsFile, nowS, targetS, spacingS, pollS, stuckS] = process.argv.slice(1);
+              const now = Number(nowS) * 1000, target = Number(targetS), spacing = Number(spacingS), poll = Number(pollS), stuckMin = Number(stuckS);
+              let t = NaN;
+              try { t = Date.parse(JSON.parse(fs.readFileSync(metaFile, "utf8")).generatedAt); } catch {}
+              const age = (now - t) / 60000;
+              // Ilegible o muy en el futuro (reloj o dato erróneo): se cuenta desde la última ejecución.
+              const readable = Number.isFinite(age) && age >= -60;
+              const site = readable ? "web-" + Math.round(age) + "-min" : "web-ilegible";
+              const say = (action, seconds, why) => console.log(action + " " + Math.max(0, Math.ceil(seconds)) + " " + site + "," + why);
+              let runs = null;
+              try { const j = JSON.parse(fs.readFileSync(runsFile, "utf8")); if (j && Array.isArray(j.workflow_runs)) runs = j.workflow_runs; } catch {}
+              (() => {
+                if (!runs) return say("esperar", poll * 60, "api-sin-respuesta");
+                const ACTIVE = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+                const active = runs.filter((r) => r && ACTIVE.has(r.status));
+                if (active.length) {
+                  // Atascada: activa desde hace más de STUCK_MINUTES (todas las activas, no solo la primera:
+                  // una en cola detrás de una atascada también lo está).
+                  const ageOf = (r) => (now - Date.parse(r.run_started_at || r.created_at)) / 60000;
+                  const old = active.filter((r) => ageOf(r) > stuckMin).sort((a, b) => ageOf(b) - ageOf(a))[0];
+                  if (old && Number.isSafeInteger(old.id)) {
+                    return say("atascada", poll * 60, "ejecución-" + old.status + "-" + old.id + "-activa-hace-" + Math.round(ageOf(old)) + "-min");
+                  }
+                  return say("esperar", poll * 60, "ejecución-" + active[0].status);
+                }
+                const created = runs.map((r) => Date.parse(r && r.created_at)).filter(Number.isFinite);
+                const since = created.length ? (now - Math.max(...created)) / 60000 : Infinity;
+                if (readable && age < target) return say("esperar", (target - age) * 60, "aún-no-toca");
+                // Sin meta.json legible, la última ejecución hace de reloj: como mucho una por hora (no cada 30 min).
+                if (!readable && since < target) return say("esperar", (target - since) * 60, "usa-última-ejecución-hace-" + Math.round(since) + "-min");
+                if (since < spacing) return say("esperar", (spacing - since) * 60, "última-ejecución-hace-" + Math.round(since) + "-min");
+                return say("lanzar", 0, "toca-actualizar");
+              })();
+            ' "$meta" "$runs" "$now" "$TARGET_MINUTES" "$MIN_SPACING_MINUTES" "$POLL_MINUTES" "$STUCK_MINUTES")" || decision="esperar 300 error-al-decidir"
+            action="${decision%% *}"
+            rest="${decision#* }"
+            wait_s="${rest%% *}"
+            reason="${rest#* }"
+            case "$wait_s" in ''|*[!0-9]*) wait_s=300 ;; esac
+            echo "$(date -u +%H:%M:%SZ) · ${reason} → ${action}"
+            if [ -z "$unreadable" ] && [ "${reason#web-ilegible,}" != "$reason" ]; then
+              unreadable="1"
+              echo "::warning title=Latido::No se puede leer data/meta.json de la web publicada; la cadencia se calcula con la última ejecución (como mucho una por hora)."
+            fi
+            if [ "$action" = "atascada" ]; then
+              if [ -z "$stuck" ]; then
+                echo "::error title=Ejecución atascada::Una ejecución de ${MAIN_WORKFLOW} lleva más de ${STUCK_MINUTES} min activa (${reason#*,}); el latido no lanzará otra hasta que termine o se cancele. Cancélala en la pestaña Actions."
+              fi
+              stuck="1"
+              action="esperar"
+            fi
+            if [ "$action" = "lanzar" ]; then
+              body="$(printf '{"ref":"%s","inputs":{"origen":"latido"}}' "$DISPATCH_REF")"
+              sent=""
+              for i in 1 2 3; do
+                if curl -fsS --max-time 20 -X POST "${auth[@]}" -H 'Content-Type: application/json' \
+                    -d "$body" -o /dev/null "$api/actions/workflows/$MAIN_WORKFLOW/dispatches"; then
+                  sent="1"
+                  break
+                fi
+                nap $(( i * 10 ))
+              done
+              if [ -n "$sent" ]; then
+                result="lanzada"
+                # Espera a que la ejecución nueva aparezca en la lista, para que el siguiente
+                # latido la vea (en curso) y no lance otra.
+                seen=""
+                for i in 1 2 3 4 5 6; do
+                  nap 15
+                  if curl -fsSL --max-time 20 --retry 1 --retry-delay 3 "${auth[@]}" \
+                      -o "$runs" "$api/actions/workflows/$MAIN_WORKFLOW/runs?event=workflow_dispatch&per_page=5" \
+                    && node -e '
+                      const fs = require("fs");
+                      const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                      const since = (Number(process.argv[2]) - 120) * 1000;
+                      process.exit((j.workflow_runs || []).some((r) => r && Date.parse(r.created_at) >= since) ? 0 : 1);
+                    ' "$runs" "$now"; then
+                    seen="1"
+                    break
+                  fi
+                done
+                if [ -n "$seen" ]; then
+                  echo "Actualización lanzada (origen=latido) y visible en Actions."
+                else
+                  echo "::warning title=Latido::Actualización lanzada, pero todavía no aparece en la lista de ejecuciones."
+                fi
+                break
+              fi
+              echo "::warning title=Latido::No se pudo lanzar ${MAIN_WORKFLOW}; se reintenta en 10 min."
+              reason="${reason},fallo-al-lanzar"
+              wait_s=$(( MAX_SLEEP_MINUTES * 60 ))
+            fi
+            remaining=$(( budget - ($(date -u +%s) - start) ))
+            if [ "$remaining" -le 0 ]; then
+              break
+            fi
+            s="$wait_s"
+            [ "$s" -le $(( MAX_SLEEP_MINUTES * 60 )) ] || s=$(( MAX_SLEEP_MINUTES * 60 ))
+            [ "$s" -le "$remaining" ] || s="$remaining"
+            [ "$s" -ge 15 ] || s=15
+            nap "$s"
+          done
+          echo "Latido: ${result} tras ${checks} comprobaciones (${reason})." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "$stuck" ]; then
+            echo "**Ejecución atascada:** el latido termina en rojo para avisar; el siguiente latido se lanza igualmente." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      # Siguiente latido, salvo si este fue cancelado (entonces ya hay otro en marcha).
+      # Un latido dura al menos MIN_BEAT_MINUTES: si algo falla de inmediato, la cadena no
+      # se convierte en una ráfaga de ejecuciones. Tras lanzarlo COMPRUEBA que aparece en la
+      # lista de ejecuciones (una respuesta 2xx no garantiza que se cree); si no aparece, o si
+      # la API falla, reintenta con espera creciente (15 s, 30 s, 1 min y luego cada 2 min)
+      # durante CHAIN_BUDGET_MINUTES. Si no lo consigue, termina en rojo (correo al dueño).
+      # Cuando el latido nuevo arranca, cancela a este (concurrencia): eso también confirma.
+      - name: Programar el siguiente latido
+        id: chain
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEARTBEAT_WORKFLOW: futstat-heartbeat.yml
+          CHAIN_REF: main
+          MIN_BEAT_MINUTES: '10'
+          # Tiempo total para lanzar y confirmar el siguiente latido (cabe en los 75 min del job).
+          CHAIN_BUDGET_MINUTES: '12'
+          # Consultas (cada 15 s) para ver aparecer el latido lanzado antes de volver a lanzarlo.
+          CONFIRM_POLLS: '10'
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          now="$(date -u +%s)"
+          begin="${BEAT_START:-}"
+          case "$begin" in ''|*[!0-9]*) begin="$now" ;; esac
+          short=$(( MIN_BEAT_MINUTES * 60 - (now - begin) ))
+          if [ "$short" -gt 0 ]; then
+            echo "Latido corto: se esperan ${short} s antes de lanzar el siguiente."
+            sleep "$short"
+          fi
+          body="$(printf '{"ref":"%s"}' "$CHAIN_REF")"
+          deadline=$(( $(date -u +%s) + CHAIN_BUDGET_MINUTES * 60 ))
+          delay=15
+          attempt=0
+          while :; do
+            attempt=$((attempt + 1))
+            sent="$(date -u +%s)"
+            if curl -fsS --max-time 20 -X POST "${auth[@]}" -H 'Content-Type: application/json' -d "$body" -o /dev/null \
+                "$api/actions/workflows/$HEARTBEAT_WORKFLOW/dispatches"; then
+              echo "Siguiente latido lanzado (intento ${attempt}); se comprueba que aparece en Actions."
+              for i in $(seq 1 "$CONFIRM_POLLS"); do
+                sleep 15
+                if curl -fsSL --max-time 20 --retry 1 --retry-delay 3 "${auth[@]}" \
+                    -o "$RUNNER_TEMP/latido-siguiente.json" "$api/actions/workflows/$HEARTBEAT_WORKFLOW/runs?per_page=10" \
+                  && node -e '
+                    const fs = require("fs");
+                    const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                    const since = (Number(process.argv[2]) - 120) * 1000;
+                    const self = String(process.env.GITHUB_RUN_ID || "");
+                    process.exit((j.workflow_runs || []).some((r) => r && String(r.id) !== self && Date.parse(r.created_at) >= since) ? 0 : 1);
+                  ' "$RUNNER_TEMP/latido-siguiente.json" "$sent"; then
+                  echo "Siguiente latido lanzado y visible en Actions." | tee -a "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                fi
+              done
+              echo "::warning title=Latido::El siguiente latido no aparece en Actions tras lanzarlo (intento ${attempt}); se vuelve a lanzar."
+            else
+              echo "::warning title=Latido::No se pudo lanzar el siguiente latido (intento ${attempt})."
+            fi
+            [ $(( $(date -u +%s) + delay )) -lt "$deadline" ] || break
+            sleep "$delay"
+            delay=$(( delay * 2 ))
+            [ "$delay" -le 120 ] || delay=120
+          done
+          echo "::error title=Latido interrumpido::No se pudo lanzar (o confirmar) el siguiente latido en ${CHAIN_BUDGET_MINUTES} min. La cadena se reinicia con la próxima ejecución de futstat-daily.yml (push, manual o programada: su job latido la relanza si no hay ninguna viva) o con el cron de respaldo de este workflow; también se puede lanzar a mano desde Actions."
+          exit 1

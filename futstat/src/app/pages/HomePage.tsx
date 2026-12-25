@@ -1,20 +1,32 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, BadgePercent, CalendarClock, Check, Flame, History, Radio, Target, TrendingUp, Users, X, Zap } from 'lucide-react';
-import type { HomeFile, MatchSummary, PlayerSeasonRow, ValuePick } from '../../types/data';
+import { Activity, ArrowRight, BadgePercent, CalendarCheck, CalendarClock, Check, Dices, Flame, GraduationCap, History, Radio, ShieldCheck, Target, Ticket, TrendingDown, TrendingUp, Users, X, Zap } from 'lucide-react';
+import type { ConfidencePick, HomeFile, MatchSummary, PlayerSeasonRow, ValuePick } from '../../types/data';
 import { useHome, useMeta } from '../lib/data';
 import { pickMarketLabel, pickSelection } from '../lib/picks';
 import { lookup } from '../lib/lookup';
 import { useLiveScores, withLive } from '../lib/live';
+import { useNow } from '../lib/hooks';
+import { upcomingFirst } from '../lib/daily';
+import { LONGSHOT_DEFAULT_MIN_ODDS } from '../lib/longshots';
+import { combo6LegsByKickoff, combo6Started, combo6Totals } from '../lib/combo6';
+import { localizeDecimals } from '../lib/picks';
 import { groupMatchesByCompetition } from '../lib/competitions';
-import { ev as fmtEv, int, kickoff, longDate, num, odds as fmtOdds, pct, plural, capitalize, sumFinite } from '../lib/format';
+import { ev as fmtEv, fromDayKey, int, kickoff, longDate, num, odds as fmtOdds, pct, plural, capitalize, relativeDay, shortDate, sumFinite } from '../lib/format';
 import {
   Card,
+  Combo6CategoryBadge,
   CompetitionBadge,
+  ConfidenceRow,
+  DailyTopRow,
   Disclaimer,
   EmptyState,
   ErrorState,
   KpiTile,
+  LegKickoff,
+  LongshotEv,
+  LongshotKindBadge,
+  LongshotWarning,
   MatchCard,
   MatchGroup,
   MatchRow,
@@ -27,6 +39,7 @@ import {
   Sparkline,
   TeamCrest,
   ValuePickChip,
+  ciText,
   cx,
   matchHref,
 } from '../components';
@@ -84,6 +97,7 @@ function FocusMatch({ match: m }: { match: MatchSummary }) {
 function DayHero({ home, liveCount }: { home: HomeFile; liveCount: number }) {
   const { data: meta } = useMeta();
   const mh = home.modelHeadline;
+  const ch = home.confidenceHeadline;
   const counts = meta?.counts;
   const focus = home.popular.find((m) => m.status === 'scheduled' && m.prediction) ?? home.popular[0];
   return (
@@ -125,12 +139,28 @@ function DayHero({ home, liveCount }: { home: HomeFile; liveCount: number }) {
           <div className="grid grid-cols-2 gap-3">
             <KpiTile label="Partidos analizados" value={int(counts?.matchesAnalyzed)} hint="Base del modelo esta temporada" icon={<Activity />} />
             <KpiTile label="Próximos 14 días" value={int(counts?.upcomingMatches)} hint={`En ${plural(meta?.competitions.length ?? 0, 'competición', 'competiciones')}`} icon={<CalendarClock />} />
-            <KpiTile label="Picks de valor" value={int(counts?.valueBets ?? home.topValue.length)} hint="EV ≥ +5% frente a la cuota" icon={<BadgePercent />} accent />
+            <KpiTile label="Picks de valor" value={int(counts?.valueBets ?? home.topValue.length)} hint="EV ≥ +5% frente a la cuota" icon={<BadgePercent />} />
+            <KpiTile
+              label="Picks alta confianza"
+              value={ch?.upcoming !== undefined ? int(ch.upcoming) : '—'}
+              hint="Próximos 14 días · cuotas bajas"
+              icon={<ShieldCheck />}
+            />
             <KpiTile
               label="Acierto 1X2"
               value={mh ? pct(mh.accuracy) : '—'}
               hint={mh ? `RPS ${num(mh.rps, 3)}${mh.marketRps ? ` · mercado ${num(mh.marketRps, 3)}` : ''}` : 'Backtest pendiente'}
               icon={<Target />}
+            />
+            <KpiTile
+              label="Alta confianza"
+              value={ch ? pct(ch.hitRate, 1) : '—'}
+              hint={
+                ch
+                  ? `Fuera de muestra · n = ${int(ch.picks)}${ch.wilsonLow !== undefined ? ` · ${ciText(ch.wilsonLow, ch.wilsonHigh)}` : ''}${ch.baselineRate !== undefined ? ` · sin modelo ${pct(ch.baselineRate, 1)}` : ''}`
+                  : 'Sin datos todavía'
+              }
+              icon={<ShieldCheck />}
             />
           </div>
           {focus && <FocusMatch match={focus} />}
@@ -199,6 +229,238 @@ function ValueList({ items }: { items: { match: MatchSummary; pick: ValuePick }[
         ))}
       </ul>
     </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Pronósticos de alta confianza
+// ---------------------------------------------------------------------------
+function ConfidenceList({ items, headline }: { items: { match: MatchSummary; pick: ConfidencePick }[]; headline: HomeFile['confidenceHeadline'] }) {
+  if (!items.length) {
+    return (
+      <EmptyState
+        compact
+        icon={<ShieldCheck />}
+        title="Sin pronósticos de alta confianza en 72 horas"
+        description="Ningún partido próximo supera los umbrales de un mercado validado fuera de muestra."
+        action={<Link to="/confianza" className="btn">Ver todos</Link>}
+      />
+    );
+  }
+  return (
+    <Card pad="none" className="overflow-hidden">
+      {headline && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line bg-surface-2/70 px-3 py-2.5 text-[13px] text-ink-2 sm:px-4">
+          <span>
+            <strong className="num font-display text-[20px] font-extrabold leading-none text-ink-1">{pct(headline.hitRate, 1)}</strong> de acierto en{' '}
+            <strong className="font-semibold text-ink-1">{int(headline.picks)}</strong> selecciones muy probables de partidos no usados para calibrar
+            {headline.wilsonLow !== undefined && <span className="num text-2xs text-ink-3"> (Wilson 90%: {ciText(headline.wilsonLow, headline.wilsonHigh)})</span>}
+          </span>
+          <span className="text-2xs text-ink-3">
+            {headline.baselineRate !== undefined ? `Sin modelo, una estrategia fija acierta ${pct(headline.baselineRate, 1)}. ` : ''}
+            {headline.avgFairOdds !== undefined ? `Cuota justa media ${num(headline.avgFairOdds, 2)}: ` : 'Cuotas bajas: '}no es una ventaja frente a la casa.
+          </span>
+        </div>
+      )}
+      <ul className="divide-y divide-line/70">
+        {items.map(({ match, pick }) => (
+          <li key={`${match.id}-${pick.family}`}>
+            <ConfidenceRow match={match} picks={[pick]} />
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Pronósticos del día (avance de /hoy)
+// ---------------------------------------------------------------------------
+function DailyTeaser({ daily }: { daily: NonNullable<HomeFile['daily']> }) {
+  const nowDate = useNow(60_000);
+  const now = nowDate.getTime();
+  const items = upcomingFirst(daily.top, now).slice(0, 4);
+  const day = fromDayKey(daily.date);
+  const name = relativeDay(day, nowDate);
+  const rel = name === 'Hoy' || name === 'Mañana';
+  return (
+    <Section
+      id="pronosticos-del-dia"
+      eyebrow={rel ? `${name} · ${shortDate(day)}` : capitalize(name)}
+      title="Pronósticos del día"
+      icon={<CalendarCheck />}
+      moreTo="/hoy"
+      moreLabel="Ver todos"
+      description={`Lo mejor de ${plural(daily.picks, 'pronóstico')} validados en ${plural(daily.matches, 'partido')}: resultado, goles, tiros, córners, tarjetas, faltas y jugadores. Muy probables y de cuota baja; no son una ventaja frente a la casa.`}
+    >
+      <Card pad="none" className="overflow-hidden">
+        <ol className="divide-y divide-line/70">
+          {items.map((t, i) => (
+            <li key={`${t.match.id}-${t.pick.family}-${t.pick.selection}`}>
+              <DailyTopRow match={t.match} pick={t.pick} rank={i + 1} now={now} day={daily.date} />
+            </li>
+          ))}
+        </ol>
+        <div className="border-t border-line px-3 py-2 sm:px-4">
+          <Link to="/hoy" className="btn-ghost -mx-2.5">
+            Ver los {int(daily.picks)} pronósticos y las combinadas del día
+            <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </Link>
+        </div>
+      </Card>
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Combinada 6 (avance de /combinada-6)
+// ---------------------------------------------------------------------------
+function Combo6Teaser({ combo6 }: { combo6: NonNullable<HomeFile['combo6']> }) {
+  const nowDate = useNow(60_000);
+  const now = nowDate.getTime();
+  const c = combo6.combo;
+  const legs = combo6LegsByKickoff(c.legs);
+  const t = combo6Totals(legs);
+  const day = fromDayKey(combo6.date);
+  const name = relativeDay(day, nowDate);
+  const rel = name === 'Hoy' || name === 'Mañana';
+  const shown = legs.slice(0, 5);
+  const started = combo6Started(c, now);
+  return (
+    <Section
+      id="combinada-6"
+      eyebrow={rel ? `${name} · ${shortDate(day)}` : capitalize(name)}
+      title="Combinada 6"
+      icon={<Ticket />}
+      moreTo="/combinada-6"
+      moreLabel="Ver la combinada"
+      description="Una pata por partido en mercados distintos: las selecciones más probables que, juntas, pagan unas 6 veces en la casa."
+    >
+      <Card pad="none" className="overflow-hidden">
+        <Link
+          to="/combinada-6"
+          className="grid gap-x-6 gap-y-3 px-3 py-3 transition-colors hover:bg-surface-2 sm:px-4 md:grid-cols-[minmax(0,1fr)_auto] md:items-center"
+          aria-label={`${c.label}: ${plural(legs.length, 'pata')}, cuota en la casa ${t.estimatedLegs ? 'aproximada ' : ''}${fmtOdds(t.bookOdds)}, probabilidad ${pct(t.prob, 1)}, 1 de cada ${int(t.oneIn)}`}
+        >
+          <span className="block min-w-0">
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="font-display text-[17px] font-bold uppercase leading-tight text-ink-1 [overflow-wrap:anywhere]">{c.label}</span>
+              <span className="text-2xs text-ink-3">
+                {plural(legs.length, 'pata')} · {plural(t.categories, 'mercado')} distintos
+              </span>
+            </span>
+            <span className="mt-1.5 block space-y-1">
+              {shown.map((l) => (
+                <span key={`${l.matchId}-${l.selection}`} className="flex min-w-0 items-center gap-2 text-[12.5px]">
+                  <LegKickoff leg={{ date: l.kickoff }} now={now} day={combo6.date} className="w-[42px] text-2xs" />
+                  <Combo6CategoryBadge category={l.category} className="max-sm:hidden" />
+                  <span className="min-w-0 truncate text-ink-2">
+                    <span className="font-semibold text-ink-1">{localizeDecimals(l.selection)}</span> · {l.home.short || l.home.name} – {l.away.short || l.away.name}
+                  </span>
+                  <span className="num ml-auto shrink-0 text-2xs text-ink-3">{pct(l.prob)}</span>
+                </span>
+              ))}
+              {legs.length > shown.length && <span className="block text-2xs text-ink-3">y {plural(legs.length - shown.length, 'pata')} más</span>}
+            </span>
+          </span>
+          <span className="flex items-end justify-between gap-4 md:flex-col md:items-end md:gap-1 md:text-right">
+            <span className="block">
+              <span className="block text-[10px] font-semibold uppercase tracking-wider text-ink-3">Cuota en la casa</span>
+              <span className="block font-display text-[34px] font-extrabold leading-none text-ink-1">
+                {t.estimatedLegs > 0 && <span className="mr-0.5 text-[22px] text-ink-3">≈</span>}
+                {fmtOdds(t.bookOdds)}
+              </span>
+            </span>
+            <span className="block text-right text-[12.5px] text-ink-2">
+              <span className="num font-semibold text-ink-1">{pct(t.prob, 1)}</span> · 1 de cada {int(t.oneIn)}
+              <span className="block text-2xs text-ink-3">justa {fmtOdds(t.fairOdds)}</span>
+            </span>
+          </span>
+        </Link>
+        <div className="space-y-2.5 border-t border-line px-3 py-3 sm:px-4">
+          <p className="flex items-start gap-1.5 text-[12.5px] leading-snug text-ink-2">
+            <TrendingDown className="mt-px h-3.5 w-3.5 shrink-0 text-neg" aria-hidden="true" />
+            <span>
+              <strong className="font-semibold text-ink-1">La mayoría de los días se pierde.</strong> Cada pata paga el margen de la casa (valor esperado{' '}
+              <span className="num text-neg">{fmtEv(t.ev)}</span>
+              {t.estimatedLegs ? `; ${int(t.estimatedLegs)} de ${int(legs.length)} cuotas estimadas` : ''}). +18.
+              {started ? ' Algún partido ya ha empezado.' : ''}
+            </span>
+          </p>
+          <Link to="/combinada-6" className="btn-ghost -mx-2.5">
+            Ver las patas, copiarlas y su historial
+            <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </Link>
+        </div>
+      </Card>
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Cuota alta 6+ (avance de /cuota-alta)
+// ---------------------------------------------------------------------------
+function LongshotTeaser({ longshot }: { longshot: NonNullable<HomeFile['longshot']> }) {
+  const nowDate = useNow(60_000);
+  const now = nowDate.getTime();
+  const bet = longshot.best!;
+  const day = fromDayKey(longshot.date);
+  const name = relativeDay(day, nowDate);
+  const rel = name === 'Hoy' || name === 'Mañana';
+  const legs = bet.legs.slice(0, 4);
+  return (
+    <Section
+      id="cuota-alta"
+      eyebrow={rel ? `${name} · ${shortDate(day)}` : capitalize(name)}
+      title="Cuota alta 6+"
+      icon={<Dices />}
+      moreTo="/cuota-alta"
+      moreLabel="Ver todas"
+      description="La apuesta de cuota alta que el modelo ve mejor, con su probabilidad real. No es una recomendación: casi siempre se pierde."
+    >
+      <Card pad="none" className="overflow-hidden">
+        <Link to="/cuota-alta" className="grid gap-x-6 gap-y-3 px-3 py-3 transition-colors hover:bg-surface-2 sm:px-4 md:grid-cols-[minmax(0,1fr)_auto] md:items-center" aria-label={`${bet.label}: cuota ${fmtOdds(bet.displayOdds)}, probabilidad ${pct(bet.prob, 1)}, 1 de cada ${int(bet.oneIn)}`}>
+          <span className="block min-w-0">
+            <span className="flex flex-wrap items-center gap-2">
+              <LongshotKindBadge kind={bet.kind} />
+              <span className="font-display text-[17px] font-bold uppercase leading-tight text-ink-1 [overflow-wrap:anywhere]">{bet.label}</span>
+            </span>
+            <span className="mt-1.5 block space-y-0.5">
+              {legs.map((l) => (
+                <span key={`${l.matchId}-${l.selection}`} className="flex min-w-0 items-center gap-2 text-[12.5px]">
+                  <span className="flex shrink-0 -space-x-1.5">
+                    <TeamCrest team={l.home} size={16} className="ring-2 ring-surface-1" />
+                    <TeamCrest team={l.away} size={16} className="ring-2 ring-surface-1" />
+                  </span>
+                  <span className="min-w-0 truncate text-ink-2">
+                    <span className="font-semibold text-ink-1">{localizeDecimals(l.selection)}</span> · {l.home.short || l.home.name} – {l.away.short || l.away.name}
+                  </span>
+                  <LegKickoff leg={l} now={now} day={longshot.date} className="text-2xs" />
+                </span>
+              ))}
+              {bet.legs.length > legs.length && <span className="block text-2xs text-ink-3">y {plural(bet.legs.length - legs.length, 'pata')} más</span>}
+            </span>
+          </span>
+          <span className="flex items-end justify-between gap-4 md:flex-col md:items-end md:gap-1 md:text-right">
+            <span className="block">
+              <span className="block text-[10px] font-semibold uppercase tracking-wider text-ink-3">{bet.marketOdds ? 'Cuota de la casa' : 'Cuota justa'}</span>
+              <span className="block font-display text-[34px] font-extrabold leading-none text-ink-1">{fmtOdds(bet.displayOdds)}</span>
+            </span>
+            <span className="block text-right text-[12.5px] text-ink-2">
+              <span className="num font-semibold text-ink-1">{pct(bet.prob, 1)}</span> · 1 de cada {int(bet.oneIn)}
+            </span>
+          </span>
+        </Link>
+        <div className="space-y-2.5 border-t border-line px-3 py-3 sm:px-4">
+          <LongshotEv bet={bet} detail={false} />
+          <LongshotWarning minOdds={LONGSHOT_DEFAULT_MIN_ODDS} compact />
+          <Link to="/cuota-alta" className="btn-ghost -mx-2.5">
+            Ver {longshot.bets > 1 ? `las ${int(longshot.bets)} apuestas` : 'la apuesta'} de cuota alta, con su historial
+            <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </Link>
+        </div>
+      </Card>
+    </Section>
   );
 }
 
@@ -286,6 +548,84 @@ function RecentResults({ matches }: { matches: MatchSummary[] }) {
 }
 
 // ---------------------------------------------------------------------------
+// Aprendizaje (avance de /aprendizaje)
+// ---------------------------------------------------------------------------
+function LearningTeaser({ learning }: { learning: NonNullable<HomeFile['learning']> }) {
+  const l7 = learning.live7;
+  const r = learning.lastRound;
+  return (
+    <Section
+      id="aprendizaje"
+      eyebrow="Registro en vivo · últimos 7 días"
+      title="¿Mejora el modelo?"
+      icon={<GraduationCap />}
+      moreTo="/aprendizaje"
+      moreLabel="Aprendizaje"
+      description="Predicciones guardadas antes de cada partido, comparadas con el mercado, y la revisión semanal de los ajustes del modelo."
+    >
+      <Card pad="none" className="overflow-hidden">
+        <div className="grid gap-4 px-3 py-3 sm:px-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] md:items-center">
+          {l7 ? (
+            <div className="grid grid-cols-3 gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">Acierto 1X2</div>
+                <div className="font-display text-[28px] font-extrabold leading-none text-ink-1">{pct(l7.accuracy, 1)}</div>
+                <div className="text-2xs text-ink-3">{plural(l7.n, 'partido')}</div>
+              </div>
+              {l7.marketN && l7.marketAccuracy !== undefined && l7.modelAccuracyOnMarket !== undefined ? (
+                <div className="col-span-2 min-w-0 rounded-lg border border-line bg-surface-2/60 px-2.5 py-1.5">
+                  <div className="truncate text-[10px] font-semibold uppercase tracking-wider text-ink-3">Mismos {int(l7.marketN)} con cuota</div>
+                  <div className="flex flex-wrap items-baseline gap-x-4 gap-y-0.5">
+                    <span className="whitespace-nowrap">
+                      <span className="font-display text-[22px] font-extrabold leading-tight text-ink-1">{pct(l7.modelAccuracyOnMarket, 1)}</span>
+                      <span className="ml-1 text-[11px] text-ink-3">modelo</span>
+                    </span>
+                    <span className="whitespace-nowrap">
+                      <span className="font-display text-[22px] font-extrabold leading-tight text-ink-2">{pct(l7.marketAccuracy, 1)}</span>
+                      <span className="ml-1 text-[11px] text-ink-3">mercado</span>
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="col-span-2 min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">RPS</div>
+                  <div className="font-display text-[28px] font-extrabold leading-none text-ink-1">{num(l7.rps, 3)}</div>
+                  <div className="text-2xs text-ink-3">menos es mejor</div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-[13px] leading-relaxed text-ink-2">
+              {learning.settled
+                ? `Esta semana no hay partidos liquidados en el registro en vivo (${int(learning.settled)} en total).`
+                : 'El registro en vivo acaba de empezar: las predicciones se guardan antes de cada partido y aparecerán aquí en cuanto haya resultados.'}
+            </p>
+          )}
+          <div className="min-w-0 text-[13px] text-ink-2">
+            {r ? (
+              <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-3">Última revisión · {shortDate(r.at)}</div>
+                {/* el resumen lo redacta el pipeline con la misma regla que la página (roundSummary): nunca dice «ninguna
+                    mejora» cuando una prueba mejoró su objetivo y la descartó otra comprobación */}
+                <p className={cx('mt-0.5 leading-relaxed', r.adopted ? 'font-semibold text-pos' : 'text-ink-1')}>{localizeDecimals(r.text)}</p>
+              </>
+            ) : (
+              <p>La primera revisión semanal de los ajustes todavía no se ha hecho.</p>
+            )}
+          </div>
+        </div>
+        <div className="border-t border-line px-3 py-2 sm:px-4">
+          <Link to="/aprendizaje" className="btn-ghost -mx-2.5">
+            Ver el registro en vivo y las revisiones del modelo
+            <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </Link>
+        </div>
+      </Card>
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Página
 // ---------------------------------------------------------------------------
 export default function HomePage() {
@@ -312,6 +652,20 @@ export default function HomePage() {
       <SafeBlock label="Resumen del día">
         <DayHero home={home} liveCount={liveCount} />
       </SafeBlock>
+
+      {home.daily && home.daily.top.length > 0 && <DailyTeaser daily={home.daily} />}
+
+      {home.longshot?.best && (
+        <SafeBlock label="Cuota alta 6+">
+          <LongshotTeaser longshot={home.longshot} />
+        </SafeBlock>
+      )}
+
+      {home.combo6?.combo && home.combo6.combo.legs.length > 0 && (
+        <SafeBlock label="Combinada 6">
+          <Combo6Teaser combo6={home.combo6} />
+        </SafeBlock>
+      )}
 
       <Section
         id="populares"
@@ -371,6 +725,17 @@ export default function HomePage() {
         )}
       </Section>
 
+      <Section
+        id="alta-confianza"
+        eyebrow="Próximas 72 horas"
+        title="Pronósticos de alta confianza"
+        icon={<ShieldCheck />}
+        moreTo="/confianza"
+        description="Selecciones muy probables y de cuota baja, de mercados validados fuera de muestra (≥ 80% de acierto). Uno por partido. Aciertan mucho porque son fáciles, no porque ganen a la casa."
+      >
+        <ConfidenceList items={(home.topConfidence ?? []).filter((x) => x.match.status === 'scheduled' && !(Date.parse(x.match.date) <= Date.now()))} headline={home.confidenceHeadline} />
+      </Section>
+
       <div className="grid gap-10 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] xl:gap-6">
         <Section id="valor" eyebrow="Valor esperado" title="Picks de valor" icon={<Zap />} moreTo="/valor" description="Selecciones con probabilidad del modelo superior a la implícita en la cuota.">
           <ValueList items={home.topValue.slice(0, 8)} />
@@ -383,6 +748,12 @@ export default function HomePage() {
       <Section id="resultados" eyebrow="Últimas 48 horas" title="Resultados recientes" icon={<History />} description="Marcadores finales y si el pronóstico 1X2 del modelo (resultado más probable) acertó.">
         <RecentResults matches={home.recent} />
       </Section>
+
+      {home.learning && (
+        <SafeBlock label="Aprendizaje">
+          <LearningTeaser learning={home.learning} />
+        </SafeBlock>
+      )}
 
       <Disclaimer />
     </div>

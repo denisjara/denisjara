@@ -1,10 +1,15 @@
 /**
- * Archivos raíz: players.json, value.json, home.json, model.json y meta.json.
+ * Archivos raíz: players.json, value.json, home.json, model.json y meta.json (confidence.json: publish/confidence.ts;
+ * daily.json: publish/daily.ts).
  */
 import type {
   BacktestSummary,
+  Combo6File,
+  ConfidenceFile,
   CompetitionMeta,
+  DailyFile,
   HomeFile,
+  LongshotFile,
   MatchSummary,
   MetaFile,
   ModelFile,
@@ -21,7 +26,7 @@ import { buildPlayerSeasonRows } from '../analytics/players';
 import { pickScore } from '../analytics/value';
 import type { BuildContext } from './context';
 import { matchSummary } from './matches';
-import { methodologySections, modelParameters } from './methodology';
+import { methodologySections, modelParameters, type DailyFamiliesSummary } from './methodology';
 import { DAY_MS, localDay, nextDay } from './util';
 
 export const GLOBAL_MAX_PLAYERS = 600;
@@ -120,6 +125,11 @@ export function buildHomeFile(
   bets: { match: MatchSummary; pick: ValuePick }[],
   players: PlayerSeasonRow[],
   backtest: BacktestSummary | undefined,
+  confidence?: { topConfidence: NonNullable<HomeFile['topConfidence']>; headline?: HomeFile['confidenceHeadline'] },
+  daily?: HomeFile['daily'],
+  longshot?: HomeFile['longshot'],
+  combo6?: HomeFile['combo6'],
+  learning?: HomeFile['learning'],
 ): HomeFile {
   const now = ctx.now;
   const ms = publishedMatches(ctx);
@@ -180,6 +190,14 @@ export function buildHomeFile(
     highlights,
   };
   if (modelHeadline) file.modelHeadline = modelHeadline;
+  if (confidence) {
+    file.topConfidence = confidence.topConfidence;
+    if (confidence.headline) file.confidenceHeadline = confidence.headline;
+  }
+  if (daily) file.daily = daily;
+  if (longshot) file.longshot = longshot;
+  if (combo6) file.combo6 = combo6;
+  if (learning) file.learning = learning;
   return file;
 }
 
@@ -201,10 +219,14 @@ export function buildModelFile(
   per: { compId: string; compName: string; backtest: BacktestSummary }[],
   backtest: BacktestSummary | undefined,
   counts: { competitions: number; teams: number; players: number; valueBets: number },
+  confidence?: ConfidenceFile,
+  daily?: { file: DailyFile; families?: DailyFamiliesSummary },
+  longshots?: LongshotFile,
+  combo6?: Combo6File,
 ): ModelFile {
   return {
     generatedAt: ctx.refDate,
-    sections: methodologySections({ ctx, backtest, ...counts }),
+    sections: methodologySections({ ctx, backtest, ...counts, confidence, daily: daily?.file, dailyFamilies: daily?.families, longshots, combo6 }),
     backtest: backtest ?? emptyBacktest(),
     perCompetition: per,
     parameters: modelParameters(ctx),

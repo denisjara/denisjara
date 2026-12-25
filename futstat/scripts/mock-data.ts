@@ -15,6 +15,36 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPETITION_BY_ID, MODEL } from '../pipeline/config';
 import { findValueBets } from '../pipeline/analytics/value';
+import { homeLearning } from '../pipeline/learning/publish';
+import { mockLearningFile } from './mock-learning';
+import { buildMatchFactors, teamAbsenceList } from '../pipeline/analytics/factors';
+import { historyView, type HistorySource } from '../pipeline/experiments/history';
+import type { MatchRecord, PlayerLine } from '../pipeline/types';
+import {
+  CATEGORY_LABEL,
+  LEG_MAX_PROB,
+  LEG_MIN_PROB,
+  MARGIN_EST,
+  MAX_LEGS,
+  MAX_PER_CATEGORY,
+  MIN_CATEGORIES,
+  MIN_LEGS,
+  TARGET_MAX,
+  TARGET_MIN,
+  dayCombos,
+  legRatio,
+  searchCombo6,
+  type Combo6EngineCombo,
+  type Combo6EngineLeg,
+} from '../pipeline/analytics/combo6';
+import {
+  CONFIDENCE_FAMILIES,
+  confidenceCandidates,
+  settleCandidate,
+  wilsonInterval,
+  type ConfidenceCandidate,
+  type ConfidenceFamily,
+} from '../pipeline/analytics/confidence';
 import {
   Elo,
   blend,
@@ -50,6 +80,7 @@ import type {
   LeagueAverages,
   Market,
   MatchEventPublic,
+  MatchFactors,
   MatchFile,
   MatchStatus,
   MatchSummary,
@@ -69,6 +100,25 @@ import type {
   StatProjection,
   TeamFile,
   TeamFormBlock,
+  ConfidenceFile,
+  ConfidencePick,
+  DailyCategory,
+  DailyCombo,
+  DailyDay,
+  DailyFile,
+  DailyMatch,
+  DailyPick,
+  LongshotBet,
+  LongshotFile,
+  LongshotKind,
+  LongshotLeg,
+  LongshotRecord,
+  Combo6Category,
+  Combo6Combo,
+  Combo6Day,
+  Combo6File,
+  Combo6Leg,
+  Combo6OddsSource,
   TeamMatchStatsPublic,
   TeamRating,
   TeamRef,
@@ -317,6 +367,8 @@ interface MatchRec {
   odds?: OddsSnapshot;
   /** probabilidades pre-partido publicadas (para resultados) */
   pre?: Prob1X2;
+  /** árbitro designado (ficticio; ausente = ESPN aún no lo publicó) */
+  referee?: { id: string; name: string };
 }
 
 const MATCHES: MatchRec[] = [];
@@ -377,20 +429,20 @@ scheduleLeague('premier', PREMIER, 11, 7);
 scheduleLeague('seriea', SERIEA, 11, 7);
 scheduleLeague('saudi', SAUDI, 8, 7);
 
-// Brasileirão: 31 jornadas jugadas, la 32 hoy/mañana (con un partido ya terminado hoy)
+// Brasileirão: 35 jornadas jugadas (recta final: hay equipos sin nada en juego), la 36 hoy/mañana (con un partido ya terminado hoy)
 {
   const rounds = roundRobin(BRASIL);
   rounds.forEach((pairs, i) => {
     const rd = i + 1;
     pairs.forEach(([h, a], k) => {
-      if (rd <= 31) {
-        addMatch('brasileirao', at(-1 - Math.round(3.5 * (31 - rd)) - (k % 2), 22, k % 2 ? 0 : 30), `Rodada ${rd}`, h, a, 'finished');
-      } else if (rd === 32) {
+      if (rd <= 35) {
+        addMatch('brasileirao', at(-1 - Math.round(3.5 * (35 - rd)) - (k % 2), 22, k % 2 ? 0 : 30), `Rodada ${rd}`, h, a, 'finished');
+      } else if (rd === 36) {
         if (k === 0) addMatch('brasileirao', Math.max(at(0, 0, 30), NOW_MS - 3 * 3600_000), `Rodada ${rd}`, h, a, 'finished');
         else if (k < 5) addMatch('brasileirao', Math.min(T_TODAY_2 + 30 * 60_000, at(0, 23, 50)), `Rodada ${rd}`, h, a, 'scheduled');
         else addMatch('brasileirao', at(1, k % 2 ? 22 : 23, 30), `Rodada ${rd}`, h, a, 'scheduled');
       } else {
-        const base = 4 + 4 * (rd - 33);
+        const base = 4 + 4 * (rd - 37);
         addMatch('brasileirao', at(base + (k % 2), 22, 30), `Rodada ${rd}`, h, a, 'scheduled');
       }
     });
@@ -445,9 +497,11 @@ scheduleLeague('saudi', SAUDI, 8, 7);
   const low = shuffle(COPA_LOWER);
   for (let i = 0; i < 5; i++) addMatch('copadelrey', at(-7, 18 + (i % 2) * 2, 0), 'Primera eliminatoria', low[i * 2], low[i * 2 + 1], 'finished');
   const big = LALIGA.slice(5, 15);
+  // segunda eliminatoria a doble partido: ida (jugada hace 4-5 días, en casa del de Primera) y vuelta hoy/mañana
+  for (let i = 0; i < 10; i++) addMatch('copadelrey', at(-5 + (i % 2), 19 + (i % 3), 0), 'Segunda eliminatoria · Ida', big[i], low[i], 'finished');
   for (let i = 0; i < 10; i++) {
     const ms = i < 5 ? (i % 2 ? T_TODAY_2 : T_TODAY_1) : at(1, i % 2 ? 20 : 18, 0);
-    addMatch('copadelrey', ms, 'Segunda eliminatoria', low[i], big[i], 'scheduled');
+    addMatch('copadelrey', ms, 'Segunda eliminatoria · Vuelta', low[i], big[i], 'scheduled');
   }
 }
 
@@ -664,6 +718,53 @@ for (const m of MATCHES) {
       elo.update({ id: m.id, date: iso(m.ms), home: m.home.id, away: m.away.id, hg: m.hg!, ag: m.ag!, kMultiplier: m.compId === 'champions' ? 1.2 : 1 });
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Árbitros (ficticios) y una sanción segura (caso límite de «Factores del partido»)
+// ---------------------------------------------------------------------------
+const REFEREES = [
+  'Mateo Lahoz', 'Jesús Gil Manzano', 'Alejandro Hernández', 'Ricardo de Burgos', 'Michael Oliver', 'Anthony Taylor',
+  'Simon Hooper', 'Daniele Orsato', 'Maurizio Mariani', 'Wilton Sampaio', 'Raphael Claus', 'Clément Turpin',
+  'Szymon Marciniak', 'Danny Makkelie', 'Turki Al-Khudhayr', 'Anderson Daronco',
+].map((name, i) => ({ id: String(9100 + i), name }));
+{
+  // terminados: casi todos con árbitro; próximos: solo los de las próximas 48 h con id par (el resto, «no publicado»)
+  for (const m of MATCHES) {
+    const h = Number(m.id);
+    const known = m.status === 'finished' || m.status === 'live' ? h % 9 !== 0 : m.ms < NOW_MS + 48 * 3_600_000 && h % 2 === 0;
+    if (known) m.referee = REFEREES[(h * 7 + m.compId.length) % REFEREES.length];
+  }
+}
+/** Expulsa (si no lo estaba ya) al jugador de campo con más minutos de `teamId` en el partido terminado `last`. */
+function forceRedCard(last: MatchRec | undefined, teamId: string): boolean {
+  const l = last?.lines?.filter((x) => x.teamId === teamId && x.p.pos !== 'G' && x.minutes >= 60).sort((a, b) => b.minutes - a.minutes)[0];
+  if (!last || !l || !last.stats) return false;
+  if (l.red === 0) {
+    const side = last.home.id === teamId ? 'home' : 'away';
+    if (l.yellow) {
+      l.yellow = 0;
+      last.stats[side].yellow = Math.max(0, (last.stats[side].yellow ?? 1) - 1);
+      last.events = (last.events ?? []).filter((e) => !(e.type === 'yellow' && e.playerId === l.p.ref.id));
+    }
+    l.red = 1;
+    last.stats[side].red = (last.stats[side].red ?? 0) + 1;
+    last.events = [...(last.events ?? []), { minute: "71'", type: 'red' as const, teamId, player: l.p.ref.name, playerId: l.p.ref.id }].sort((a, b) => parseInt(a.minute) - parseInt(b.minute));
+  }
+  return true;
+}
+/** Próximo partido de LaLiga cuyo local llega con un habitual expulsado en su último partido de liga. */
+const SUSP_MATCH: MatchRec | undefined = (() => {
+  const next = MATCHES.filter((m) => m.compId === 'laliga' && m.status === 'scheduled').sort((a, b) => a.ms - b.ms)[0];
+  if (!next) return undefined;
+  const last = MATCHES.filter((m) => m.compId === 'laliga' && m.status === 'finished' && (m.home.id === next.home.id || m.away.id === next.home.id) && m.ms < next.ms).sort((a, b) => b.ms - a.ms)[0];
+  return forceRedCard(last, next.home.id) ? next : undefined;
+})();
+/** Primera vuelta de Copa: el visitante (de Primera) llega con un habitual expulsado en la ida (vuelta con árbitro + bajas). */
+{
+  const vuelta = MATCHES.filter((m) => m.compId === 'copadelrey' && m.status === 'scheduled' && m.round.includes('Vuelta')).sort((a, b) => a.ms - b.ms)[0];
+  const ida = vuelta && MATCHES.find((m) => m.compId === 'copadelrey' && m.status === 'finished' && m.home.id === vuelta.away.id && m.away.id === vuelta.home.id);
+  if (vuelta) forceRedCard(ida, vuelta.away.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +1014,112 @@ interface Pred {
   markets: Market[];
   valueBets: ValuePick[];
   lam: { lambdaHome: number; lambdaAway: number; rho: number };
+  /** candidatos de alta confianza (mismo generador que producción) y picks seleccionados con las reglas de prueba */
+  cands: ConfidenceCandidate[];
+  conf: ConfidencePick[];
+}
+
+// ---------------------------------------------------------------------------
+// Alta confianza: candidatos reales (pipeline/analytics/confidence.ts) y reglas de prueba con cifras realistas
+// ---------------------------------------------------------------------------
+interface MockRule {
+  /** umbral (prob. del modelo) de la franja oro: solo se publica el nivel oro */
+  gold: number;
+  /** fuente de la regla */
+  source?: 'mercado' | 'estadistico';
+  /** acierto histórico y n de la franja oro (dentro de muestra) */
+  oro: [number, number];
+  /** validación fuera de muestra de la regla (walk-forward mensual): aciertos y resueltos */
+  val: [number, number];
+  /** holdout de la familia: aciertos y resueltos (sin holdout = regla validada después del corte) */
+  hold?: [number, number];
+  /** tasa base de la familia en el holdout */
+  base: number;
+}
+/** Cifras del build real del 18 nov 2026 (redondeadas): reglas publicadas en producción. */
+const MOCK_RULES: Partial<Record<ConfidenceFamily, MockRule>> = {
+  dc: { gold: 0.87, oro: [0.886, 385], val: [128, 142], base: 0.811 },
+  dnb: { gold: 0.85, oro: [0.919, 246], val: [54, 58], base: 0.73 },
+  'ah+1.5': { gold: 0.86, oro: [0.907, 1420], val: [1349, 1521], hold: [749, 845], base: 0.911 },
+  'ou-1.5-over': { gold: 0.87, oro: [0.891, 321], val: [193, 222], hold: [83, 93], base: 0.809 },
+  'ou-4.5-under': { gold: 0.88, oro: [0.91, 589], val: [170, 183], hold: [82, 91], base: 0.801 },
+  'team-score': { gold: 0.86, oro: [0.907, 689], val: [453, 490], hold: [220, 240], base: 0.857 },
+  'team-under-2.5': { gold: 0.87, oro: [0.908, 1310], val: [1060, 1174], hold: [541, 608], base: 0.893 },
+  'corners-over-6.5': { gold: 0.85, oro: [0.892, 766], val: [542, 624], hold: [244, 273], base: 0.854 },
+  'cards-over-1.5': { gold: 0.79, oro: [0.926, 1040], val: [626, 678], hold: [443, 480], base: 0.938 },
+};
+/** Tasas base de las familias sin regla publicada (holdout real). */
+const MOCK_BASE: Partial<Record<ConfidenceFamily, number>> = {
+  '1x2-fav': 0.566, 'ou-2.5-over': 0.577, 'ou-2.5-under': 0.423, 'ou-3.5-under': 0.636, 'btts-yes': 0.569, 'btts-no': 0.431, 'team-under-1.5': 0.692,
+  'corners-over-7.5': 0.748, 'corners-over-8.5': 0.637, 'corners-under-11.5': 0.703, 'corners-under-12.5': 0.783, 'cards-over-2.5': 0.807, 'cards-under-5.5': 0.689, 'cards-under-6.5': 0.811,
+};
+const MOCK_OOS = (f: string) => {
+  const rule = MOCK_RULES[f as ConfidenceFamily];
+  if (!rule) return {};
+  const [vh, vn] = rule.val;
+  const [vlo, vhi] = wilsonInterval(vh, vn);
+  const out: Partial<ConfidencePick> = { validationHitRate: r(vh / vn, 4), validationN: vn, validationWilsonLow: r(vlo, 4), validationWilsonHigh: r(vhi, 4), baseRate: rule.base };
+  if (rule.hold) {
+    const [hh, hn] = rule.hold;
+    const [lo, hi] = wilsonInterval(hh, hn);
+    Object.assign(out, { holdoutHitRate: r(hh / hn, 4), holdoutN: hn, holdoutWilsonLow: r(lo, 4), holdoutWilsonHigh: r(hi, 4) });
+  }
+  return out;
+};
+
+/** Selección como en producción: solo franja oro, como mucho 2 por partido de temas distintos, por prob. recalibrada. */
+function mockConfidencePicks(cands: ConfidenceCandidate[]): ConfidencePick[] {
+  const eligible = cands
+    .map((c) => {
+      const rule = MOCK_RULES[c.family];
+      if (!rule || c.prob < rule.gold) return undefined;
+      const calibratedProb = r(clampN(rule.oro[0] + (c.prob - rule.gold) * 0.6, 0.85, 0.97), 4);
+      const pick: ConfidencePick = {
+        family: c.family,
+        marketId: c.marketId,
+        market: c.market,
+        selection: c.selection,
+        prob: r(c.prob, 4),
+        fairOdds: r(1 / c.prob, 3),
+        tier: 'oro',
+        historicalHitRate: rule.oro[0],
+        historicalN: rule.oro[1],
+        threshold: rule.gold,
+        calibratedProb,
+        source: c.segment,
+        ...MOCK_OOS(c.family),
+      };
+      if (c.marketOdds) {
+        pick.marketOdds = r(c.marketOdds, 3);
+        if (c.oddsKind) pick.oddsKind = c.oddsKind;
+      }
+      return { pick, theme: c.theme };
+    })
+    .filter((x): x is { pick: ConfidencePick; theme: ConfidenceCandidate['theme'] } => !!x)
+    .sort((a, b) => b.pick.calibratedProb! - a.pick.calibratedProb! || b.pick.prob - a.pick.prob);
+  const out: ConfidencePick[] = [];
+  const themes = new Set<string>();
+  for (const e of eligible) {
+    if (out.length >= 2 || themes.has(e.theme)) continue;
+    themes.add(e.theme);
+    out.push(e.pick);
+  }
+  return out;
+}
+
+/** Picks de un partido terminado resueltos con su marcador y sus estadísticas (córners, tarjetas). */
+function mockSettled(m: MatchRec, cands: ConfidenceCandidate[]): ConfidencePick[] {
+  if (m.hg === undefined || m.ag === undefined) return [];
+  const st = m.stats;
+  const corners = st && st.home.corners !== undefined && st.away.corners !== undefined ? st.home.corners + st.away.corners : undefined;
+  const cards = st && st.home.yellow !== undefined && st.away.yellow !== undefined ? st.home.yellow + st.away.yellow + (st.home.red ?? 0) + (st.away.red ?? 0) : undefined;
+  const out: ConfidencePick[] = [];
+  for (const pick of mockConfidencePicks(cands)) {
+    const c = cands.find((x) => x.family === pick.family && x.selection === pick.selection)!;
+    const res = settleCandidate(c, { hg: m.hg, ag: m.ag, corners, cards });
+    if (res) out.push({ ...pick, result: res });
+  }
+  return out;
 }
 const PRED = new Map<string, Pred>();
 const SEASON = new Map<string, Map<string, TeamSeasonStats>>();
@@ -1088,7 +1295,17 @@ function predict(m: MatchRec): Pred {
     explanation,
     confidence: conf,
   };
-  const out: Pred = { q, model, markets, valueBets, lam: { ...lam, rho: base.rho } };
+  const cands = confidenceCandidates({
+    homeName: m.home.name,
+    awayName: m.away.name,
+    p: ensR,
+    matrix: mat10,
+    projections: proj,
+    odds,
+  });
+  const safePicks = m.status === 'scheduled' ? mockConfidencePicks(cands) : [];
+  if (safePicks[0]) q.safe = safePicks[0];
+  const out: Pred = { q, model, markets, valueBets, lam: { ...lam, rho: base.rho }, cands, conf: safePicks };
   PRED.set(m.id, out);
   return out;
 }
@@ -1154,6 +1371,78 @@ function summary(m: MatchRec): MatchSummary {
   return s;
 }
 
+// ---------------------------------------------------------------------------
+// Vista del pasado del mundo simulado (para «Factores del partido» con el módulo real analytics/factors.ts)
+// ---------------------------------------------------------------------------
+function toRecord(m: MatchRec): MatchRecord {
+  const rec: MatchRecord = { id: m.id, compId: m.compId, season: 2026, currentSeason: true, date: iso(m.ms), status: m.status, round: m.round, home: ref(m.home), away: ref(m.away) };
+  if (m.status === 'finished' && m.hg !== undefined && m.ag !== undefined) rec.score = { home: m.hg, away: m.ag };
+  if (m.stats) rec.stats = { home: { ...m.stats.home }, away: { ...m.stats.away } };
+  if (m.events) rec.events = m.events.map((e) => ({ minute: parseInt(e.minute, 10) || 0, clock: e.minute, type: e.type, teamId: e.teamId, playerId: e.playerId, player: e.player }));
+  if (m.referee) rec.referee = m.referee;
+  return rec;
+}
+const MOCK_RECORDS = new Map(MATCHES.map((m) => [m.id, toRecord(m)]));
+const MOCK_LINES = new Map<string, PlayerLine[]>();
+for (const m of MATCHES) {
+  if (m.status !== 'finished' || !m.lines) continue;
+  for (const l of m.lines) {
+    const isHome = l.teamId === m.home.id;
+    const line: PlayerLine = {
+      matchId: m.id,
+      compId: m.compId,
+      date: iso(m.ms),
+      teamId: l.teamId,
+      opponentId: isHome ? m.away.id : m.home.id,
+      isHome,
+      playerId: l.p.ref.id,
+      name: l.p.ref.name,
+      short: l.p.ref.short,
+      position: l.p.pos,
+      starter: l.minutes >= 60,
+      minutes: l.minutes,
+      goals: l.goals,
+      assists: l.assists,
+      shots: l.shots,
+      shotsOnTarget: l.sot,
+      yellow: l.yellow,
+      red: l.red,
+      foulsCommitted: l.foulsC,
+      foulsSuffered: l.foulsS,
+      offsides: l.offsides,
+      ownGoals: 0,
+    };
+    const list = MOCK_LINES.get(l.teamId) ?? [];
+    list.push(line);
+    MOCK_LINES.set(l.teamId, list);
+  }
+}
+const MOCK_HISTORY: HistorySource = (() => {
+  const byTeam = new Map<string, MatchRecord[]>();
+  const byComp = new Map<string, MatchRecord[]>();
+  const byRef = new Map<string, MatchRecord[]>();
+  const push = (mp: Map<string, MatchRecord[]>, k: string, r: MatchRecord) => (mp.get(k) ?? mp.set(k, []).get(k)!).push(r);
+  for (const r of MOCK_RECORDS.values()) {
+    push(byTeam, r.home.id, r);
+    push(byTeam, r.away.id, r);
+    push(byComp, r.compId, r);
+    if (r.referee) push(byRef, r.referee.id, r);
+  }
+  return { matchesByTeam: byTeam, matchesByComp: byComp, elo, linesByTeam: MOCK_LINES, matchesByReferee: byRef };
+})();
+/** Factores del partido del mundo simulado (props sin los sancionados, como en producción). */
+function mockFactors(m: MatchRec, props: { home: PlayerProp[]; away: PlayerProp[] }): { factors: MatchFactors; players: { home: PlayerProp[]; away: PlayerProp[] } } {
+  const rec = MOCK_RECORDS.get(m.id)!;
+  const hv = historyView(MOCK_HISTORY, Date.parse(rec.date));
+  const lines = { home: MOCK_LINES.get(m.home.id) ?? [], away: MOCK_LINES.get(m.away.id) ?? [] };
+  const out = (teamId: string, ls: PlayerLine[]) => new Set(teamAbsenceList(rec, teamId, ls, hv, true).filter((a) => a.minutesFactor === 0).map((a) => a.playerId));
+  const outH = out(m.home.id, lines.home);
+  const outA = out(m.away.id, lines.away);
+  const players = { home: props.home.filter((p) => !outH.has(p.player.id)), away: props.away.filter((p) => !outA.has(p.player.id)) };
+  const factors = buildMatchFactors({ match: rec, comp: COMPETITION_BY_ID.get(m.compId)!, history: hv, lines, players });
+  return { factors, players };
+}
+
 // Elegir partidos con análisis completo: los más populares próximos/en vivo + 2 terminados recientes
 {
   const upcoming = MATCHES.filter((m) => (m.status === 'scheduled' && m.ms < NOW_MS + 14 * DAY) || m.status === 'live');
@@ -1166,6 +1455,16 @@ function summary(m: MatchRec): MatchSummary {
   }
   const recent = MATCHES.filter((m) => m.status === 'finished' && m.ms > NOW_MS - 3 * DAY).sort((a, b) => popularity(b) - popularity(a));
   for (const m of recent.slice(0, 2)) DETAIL.add(m.id);
+  // casos límite de «Factores del partido»: sanción probable, vuelta de eliminatoria y equipo sin nada en juego
+  if (SUSP_MATCH) DETAIL.add(SUSP_MATCH.id);
+  const vuelta = MATCHES.filter((m) => m.compId === 'copadelrey' && m.status === 'scheduled' && m.round.includes('Vuelta')).sort((a, b) => a.ms - b.ms)[0];
+  if (vuelta) DETAIL.add(vuelta.id);
+  const bra = MATCHES.filter((m) => m.compId === 'brasileirao' && m.status === 'scheduled').sort((a, b) => a.ms - b.ms);
+  const calm = bra.find((m) => {
+    const st = mockFactors(m, { home: [], away: [] }).factors.stakes;
+    return st?.home.status === 'sin nada en juego' || st?.away.status === 'sin nada en juego';
+  });
+  if (calm ?? bra[0]) DETAIL.add((calm ?? bra[0]).id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1389,7 +1688,7 @@ function simulate(c: string, table: StandingRow[]): SeasonSimulation | undefined
     for (const z of cfg.simulationZones!) {
       const from = z.from < 0 ? n + z.from + 1 : z.from;
       const to = z.to < 0 ? n + z.to + 1 : z.to;
-      probs[z.label] = r(sum(dist.slice(from - 1, to)), 4);
+      probs[z.label] = Math.min(1, r(sum(dist.slice(from - 1, to)), 4)); // suma de redondeos: puede pasar de 1 por 1e-4
     }
     const expRank = sum(dist.map((p, k) => p * (k + 1)));
     return { team: row.team, currentPoints: row.points, expectedPoints: r(ptsSum[i] / IT, 1), expectedRank: r(expRank, 2), probs, positionDist: dist };
@@ -1649,6 +1948,7 @@ for (const id of DETAIL) {
     { key: 'cs', label: 'Porterías a cero', home: sh.cleanSheetPct, away: sa.cleanSheetPct, better: 'high', format: 'pct' },
     { key: 'elo', label: 'Rating Elo', home: fh.elo, away: fa.elo, better: 'high', format: 'int' },
   ];
+  const fx = mockFactors(m, { home: propsFor(m.home, p.lam.lambdaHome), away: propsFor(m.away, p.lam.lambdaAway) });
   const file: MatchFile = {
     generatedAt: GENERATED_AT,
     match: S(m),
@@ -1658,7 +1958,7 @@ for (const id of DETAIL) {
     form: { home: fh, away: fa },
     h2h,
     comparison,
-    players: { home: propsFor(m.home, p.lam.lambdaHome), away: propsFor(m.away, p.lam.lambdaAway) },
+    players: fx.players,
     valueBets: m.status === 'scheduled' ? p.valueBets : [],
     table: table.length
       ? {
@@ -1671,6 +1971,9 @@ for (const id of DETAIL) {
     actual: m.stats ? { home: m.stats.home, away: m.stats.away } : undefined,
     events: m.events,
   };
+  const conf = m.status === 'scheduled' ? p.conf : m.status === 'finished' ? mockSettled(m, p.cands) : [];
+  if (conf.length) file.confidence = conf;
+  file.factors = fx.factors;
   matchFiles.push(file);
   write(`matches/${m.id}.json`, file);
 }
@@ -1802,6 +2105,403 @@ const modelFile: ModelFile = {
 };
 write('model.json', modelFile);
 
+// --- Alta confianza (confidence.json)
+const slimS = (m: MatchRec): MatchSummary => {
+  const x = S(m);
+  const out: MatchSummary = { id: x.id, compId: x.compId, compName: x.compName, date: x.date, status: x.status, home: x.home, away: x.away, hasDetail: x.hasDetail };
+  if (x.round) out.round = x.round;
+  if (x.statusDetail) out.statusDetail = x.statusDetail;
+  if (x.score) out.score = x.score;
+  return out;
+};
+const confPicks: ConfidenceFile['picks'] = [];
+for (const m of MATCHES.filter((x) => x.status === 'scheduled' && x.ms < NOW_MS + 14 * DAY).sort((a, b) => a.ms - b.ms || a.id.localeCompare(b.id))) {
+  for (const pick of predict(m).conf) confPicks.push({ match: slimS(m), pick });
+}
+const confRecent: ConfidenceFile['recent'] = [];
+for (const m of MATCHES.filter((x) => x.status === 'finished' && x.ms > NOW_MS - 14 * DAY && x.pre).sort((a, b) => b.ms - a.ms || a.id.localeCompare(b.id))) {
+  const mat = scoreMatrix(m.lamH, m.lamA, -0.05, 10);
+  const cands = confidenceCandidates({ homeName: m.home.name, awayName: m.away.name, p: m.pre!, matrix: mat, projections: projectionsFor(m), odds: m.odds });
+  for (const pick of mockSettled(m, cands)) confRecent.push({ match: slimS(m), pick, hit: pick.result === 'hit' });
+}
+const holdRows = Object.values(MOCK_RULES).filter((x) => x.hold);
+const holdHits = sum(holdRows.map((x) => x.hold![0]));
+const holdN = sum(holdRows.map((x) => x.hold![1]));
+const rec = (hits: number, n: number, picks = n) => {
+  const [lo, hi] = wilsonInterval(hits, n);
+  return { picks, n, hits, hitRate: r(hits / n, 4), wilsonLow: r(lo, 4), wilsonHigh: r(hi, 4) };
+};
+const expBase = sum(holdRows.map((x) => x.hold![1] * x.base)) / holdN;
+const wfFolds: [number, number, number, number][] = [
+  // inicio (días antes de DAY0), partidos, aciertos, resueltos
+  [170, 51, 0, 0],
+  [140, 164, 105, 118],
+  [109, 708, 970, 1105],
+  [78, 733, 1031, 1141],
+  [48, 923, 1426, 1568],
+  [17, 405, 680, 763],
+];
+const confidenceFile: ConfidenceFile = {
+  generatedAt: GENERATED_AT,
+  picks: confPicks,
+  recent: confRecent,
+  track: {
+    holdout: { ...rec(holdHits, holdN), voids: 0, from: iso(DAY0 - 62 * DAY), to: iso(NOW_MS - DAY), matches: 1605 },
+    virgin: { ...rec(921, 1031), voids: 0, from: iso(DAY0 - 23 * DAY), to: iso(NOW_MS - DAY), matches: 610 },
+    calibration: { from: iso(DAY0 - 300 * DAY), to: iso(DAY0 - 63 * DAY), matches: 2393 },
+    byTier: [{ tier: 'oro', ...rec(holdHits, holdN), voids: 0 }],
+    bySource: [{ source: 'mercado', ...rec(holdHits, holdN), voids: 0 }],
+    byFamily: CONFIDENCE_FAMILIES.map((f) => {
+      const rule = MOCK_RULES[f.id];
+      const h = rule?.hold;
+      const row: ConfidenceFile['track']['byFamily'][number] = {
+        family: f.id,
+        label: f.label,
+        theme: f.theme,
+        active: !!rule,
+        thresholds: rule ? [{ source: 'mercado', threshold: rule.gold, validationN: rule.val[1], validationHits: rule.val[0], validationHitRate: r(rule.val[0] / rule.val[1], 4) }] : [],
+        picks: h ? h[1] : 0,
+        n: h ? h[1] : 0,
+        hits: h ? h[0] : 0,
+      };
+      if (rule) row.threshold = rule.gold;
+      const base = rule?.base ?? MOCK_BASE[f.id];
+      if (base !== undefined) {
+        row.baseRate = base;
+        row.baseN = f.theme === 'corners' ? 1257 : f.theme === 'tarjetas' ? 1249 : 1444;
+      }
+      if (h) {
+        const x = rec(h[0], h[1]);
+        row.hitRate = x.hitRate;
+        row.wilsonLow = x.wilsonLow;
+        row.wilsonHigh = x.wilsonHigh;
+        row.avgFairOdds = 1.13;
+        if (base !== undefined) row.lift = x.hitRate - base;
+      }
+      if (f.id === 'cards-over-2.5') {
+        row.excluded = 'en las dos fuentes, por decisión tomada con el walk-forward mensual: 93/125 = 74,4 % fuera de muestra (datos simulados)';
+        row.note = 'Excluida de antemano: falló fuera de muestra en el walk-forward (74,4 %).';
+      } else if (!rule) row.note = 'No se publica: en el histórico no llega al 82 % de acierto con muestra suficiente.';
+      return row;
+    }),
+    coverage: { picksPerDay: 42.4, picksPerMatchDay: 43.1, matches: 1605, matchesWithPick: 1402 },
+    avgFairOdds: 1.128,
+    avgProb: 0.888,
+    baseline: { label: 'el visitante marca menos de 3 goles + más de 1,5 tarjetas (cuando hay dato), en todos los partidos', ...rec(2761, 3125), matches: 1605 },
+    expectedBaseRate: r(expBase, 4),
+    lift: r(holdHits / holdN - expBase, 4),
+    walkForward: {
+      ...rec(4212, 4695, 4709),
+      voids: 14,
+      from: iso(DAY0 - 170 * DAY),
+      to: iso(NOW_MS - DAY),
+      matches: 2984,
+      folds: wfFolds.map(([d, matches, hits, n], k) => ({
+        start: iso(DAY0 - d * DAY),
+        end: k + 1 < wfFolds.length ? iso(DAY0 - wfFolds[k + 1][0] * DAY) : iso(NOW_MS - DAY),
+        matches,
+        picks: n,
+        n,
+        hits,
+        hitRate: n ? r(hits / n, 4) : 0,
+      })),
+      roi: { bets: 139, roi: -0.0087, profit: -1.209, hitRate: 0.9134, avgOdds: 1.084, synthetic: 138 },
+    },
+    excluded: [{ family: 'cards-over-2.5', label: 'Más de 2.5 tarjetas', reason: 'en las dos fuentes, por decisión tomada con el walk-forward mensual: 93/125 = 74,4 % fuera de muestra (datos simulados)' }],
+  },
+  rules: {
+    level: 0,
+    targetRate: 0.82,
+    from: iso(DAY0 - 300 * DAY),
+    to: iso(NOW_MS - DAY),
+    matches: 3998,
+    active: Object.keys(MOCK_RULES).length,
+    unvalidated: 9,
+    validation: { minN: 30, minRate: 0.8 },
+    maxPerMatch: 2,
+    minHitRate: 0.85,
+  },
+  note: 'Son selecciones muy probables con cuota baja (cuota justa media 1,13), no una ventaja frente a la casa: una estrategia fija sin modelo acierta 88,4 % en los mismos partidos y, frente a la tasa base de sus familias, el lift es de +0,5 pp. Casi ninguno de estos mercados tiene cuota publicada en la fuente: su rentabilidad no se puede medir. No garantiza nada. Juego responsable, solo mayores de 18 años. (Datos simulados.)',
+};
+write('confidence.json', confidenceFile);
+
+// --- Pronósticos del día (daily.json): mejores selecciones validadas de hoy y de los próximos días con partidos
+/** Reglas de prueba de las categorías que no existen en confidence.json (tiros, faltas, jugadores). */
+const MOCK_DAILY_RULES: Record<string, { gold: number; val: [number, number]; base: number }> = {
+  'shots-over': { gold: 0.86, val: [412, 468], base: 0.842 },
+  'sot-over': { gold: 0.85, val: [305, 349], base: 0.851 },
+  // muestra pequeña a propósito (n < 50): la UI no debe darle acierto propio
+  'fouls-over': { gold: 0.85, val: [38, 44], base: 0.83 },
+  'player-shots-1': { gold: 0.86, val: [520, 588], base: 0.861 },
+  'player-sot-1': { gold: 0.8, val: [301, 352], base: 0.79 },
+};
+const DAILY_LABEL: Record<DailyCategory, string> = { resultado: 'Resultado', goles: 'Goles', tiros: 'Tiros', corners: 'Córners', tarjetas: 'Tarjetas', faltas: 'Faltas', jugadores: 'Jugadores' };
+const DAILY_ORDER: DailyCategory[] = ['resultado', 'goles', 'tiros', 'corners', 'tarjetas', 'faltas', 'jugadores'];
+const es = (x: number, d = 1) => x.toFixed(d).replace('.', ',');
+const miles = (x: number) => String(Math.round(x)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+const madridDay = (ms: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+const overFromDist = (dist: number[], line: number) => sum(dist.filter((_, k) => k > line));
+const dailyScore = (cal: number, rate: number, n: number, base: number) => Math.round(clampN(100 * (0.6 * cal + 0.3 * rate + 0.1 * clampN(0.5 + (rate - base) * 5, 0, 1)) - (n < 50 ? 6 : 0), 0, 100) * 10) / 10;
+
+function dailyPicksFor(m: MatchRec): { picks: DailyPick[]; expected: DailyMatch['expected']; analysis: string[] } {
+  const pred = predict(m);
+  const proj = projectionsFor(m);
+  const P = (k: StatProjection['key']) => proj.find((x) => x.key === k)!;
+  const la = AVG.get(m.compId)!;
+  const comp = COMPETITION_BY_ID.get(m.compId)!.shortName;
+  const hn = m.home.short;
+  const an = m.away.short;
+  const q = pred.q;
+  const all: DailyPick[] = [];
+
+  // 1) familias de alta confianza (resultado, goles, córners, tarjetas): mismos candidatos y reglas que confidence.json
+  for (const c of pred.cands) {
+    const rule = MOCK_RULES[c.family];
+    if (!rule || c.prob < rule.gold) continue;
+    const cal = r(clampN(rule.oro[0] + (c.prob - rule.gold) * 0.6, 0.85, 0.97), 4);
+    const pc = P('corners');
+    const pk = P('cards');
+    const reason =
+      c.theme === 'resultado'
+        ? `Elo ${miles(elo.get(m.home.id))} (${hn}) frente a ${miles(elo.get(m.away.id))} (${an}); el ensamble da ${Math.round(q.p.home * 100)}% / ${Math.round(q.p.draw * 100)}% / ${Math.round(q.p.away * 100)}%.`
+        : c.theme === 'goles'
+          ? `Goles esperados ${es(q.xgHome, 2)}–${es(q.xgAway, 2)} (total ${es(q.xgHome + q.xgAway, 2)}); en ${comp} se marcan ${es(la.goalsPerMatch, 2)} por partido.`
+          : c.theme === 'corners'
+            ? `Proyección de ${es(pc.total)} córners (${es(pc.home)}–${es(pc.away)}); la media de ${comp} es ${es(la.cornersPerMatch)}.`
+            : `Proyección de ${es(pk.total)} tarjetas (${es(pk.home)}–${es(pk.away)}); la media de ${comp} es ${es(la.cardsPerMatch)}.`;
+    const pick: DailyPick = {
+      family: c.family,
+      marketId: c.marketId,
+      market: c.market,
+      selection: c.selection,
+      prob: r(c.prob, 4),
+      fairOdds: r(1 / c.prob, 3),
+      tier: 'oro',
+      historicalHitRate: rule.oro[0],
+      historicalN: rule.oro[1],
+      threshold: rule.gold,
+      calibratedProb: cal,
+      source: c.segment,
+      ...MOCK_OOS(c.family),
+      category: c.theme,
+      reason,
+      score: dailyScore(cal, rule.val[0] / rule.val[1], rule.val[1], rule.base),
+      lift: r(rule.val[0] / rule.val[1] - rule.base, 4),
+    };
+    if (c.marketOdds) {
+      pick.marketOdds = r(c.marketOdds, 3);
+      if (c.oddsKind) pick.oddsKind = c.oddsKind;
+    } else if (m.odds && c.theme === 'goles' && Number(m.id) % 3 !== 0) {
+      // en la fuente real casi ningún mercado de goles por línea trae cuota; aquí 2 de cada 3 partidos con cuotas
+      // la llevan (con el margen de la casa: siempre por debajo de la cuota justa) para probar las dos presentaciones
+      pick.marketOdds = Math.max(1.01, r(1 / (c.prob * 1.055), 2));
+      pick.oddsKind = 'directa';
+    }
+    all.push(pick);
+  }
+
+  // 2) totales de tiros, tiros a puerta y faltas: la línea más alta que supera el umbral de su regla
+  const statPick = (family: string, key: StatProjection['key'], category: DailyCategory, noun: string, lines: number[], avg: number | undefined) => {
+    const rule = MOCK_DAILY_RULES[family];
+    const pr = P(key);
+    const best = lines
+      .map((line) => ({ line, p: overFromDist(pr.totalDist, line) }))
+      .filter((x) => x.p >= rule.gold && x.p <= 0.97)
+      .sort((a, b) => b.line - a.line)[0];
+    if (!best) return;
+    const [vh, vn] = rule.val;
+    const [lo, hi] = wilsonInterval(vh, vn);
+    const cal = r(clampN(vh / vn + (best.p - rule.gold) * 0.6, 0.8, 0.97), 4);
+    all.push({
+      family: `${family}-${best.line}`,
+      marketId: `${key === 'shotsOnTarget' ? 'sot' : key}-ou-${best.line}`,
+      market: `${pr.label} totales`,
+      selection: `Más de ${best.line} ${noun}`,
+      prob: r(best.p, 4),
+      fairOdds: r(1 / best.p, 3),
+      tier: 'oro',
+      historicalHitRate: r(vh / vn + 0.012, 4),
+      historicalN: vn * 2,
+      threshold: rule.gold,
+      calibratedProb: cal,
+      source: m.odds ? 'mercado' : 'estadistico',
+      validationHitRate: r(vh / vn, 4),
+      validationN: vn,
+      validationWilsonLow: r(lo, 4),
+      validationWilsonHigh: r(hi, 4),
+      baseRate: rule.base,
+      category,
+      reason: `Proyección de ${es(pr.total)} ${noun} (${hn} ${es(pr.home)} – ${es(pr.away)} ${an})${avg !== undefined ? `; la media de ${comp} es ${es(avg)}` : ''}.`,
+      score: dailyScore(cal, vh / vn, vn, rule.base),
+      lift: r(vh / vn - rule.base, 4),
+    });
+  };
+  statPick('sot-over', 'shotsOnTarget', 'tiros', 'tiros a puerta', [4.5, 5.5, 6.5, 7.5, 8.5], la.shotsOnTargetPerMatch);
+  statPick('shots-over', 'shots', 'tiros', 'tiros', [16.5, 18.5, 20.5, 22.5, 24.5], la.shotsPerMatch);
+  statPick('fouls-over', 'fouls', 'faltas', 'faltas', [16.5, 18.5, 20.5, 22.5], la.foulsPerMatch);
+
+  // 3) props de jugadores (1+ tiro / 1+ tiro a puerta) de titulares probables
+  for (const [t, lam] of [[m.home, pred.lam.lambdaHome], [m.away, pred.lam.lambdaAway]] as [TeamDef, number][]) {
+    for (const pp of propsFor(t, lam).filter((x) => x.expMinutes >= 65).slice(0, 3)) {
+      const opts: [string, number, string, string][] = [
+        ['player-sot-1', pp.pSot1, 'Tiros a puerta del jugador', '1 o más tiros a puerta'],
+        ['player-shots-1', pp.pShots1, 'Tiros del jugador', '1 o más tiros'],
+      ];
+      const opt = opts.find(([f, pr]) => pr >= MOCK_DAILY_RULES[f].gold && pr <= 0.97);
+      if (!opt) continue;
+      const [family, prob, market, what] = opt;
+      const rule = MOCK_DAILY_RULES[family];
+      const [vh, vn] = rule.val;
+      const [lo, hi] = wilsonInterval(vh, vn);
+      const cal = r(clampN(vh / vn + (prob - rule.gold) * 0.5, 0.8, 0.96), 4);
+      all.push({
+        family,
+        marketId: `${family}-${pp.player.id}`,
+        market,
+        selection: `${pp.player.short}: ${what}`,
+        prob: r(prob, 4),
+        fairOdds: r(1 / prob, 3),
+        tier: 'oro',
+        historicalHitRate: r(vh / vn + 0.01, 4),
+        historicalN: vn * 2,
+        threshold: rule.gold,
+        calibratedProb: cal,
+        source: m.odds ? 'mercado' : 'estadistico',
+        validationHitRate: r(vh / vn, 4),
+        validationN: vn,
+        validationWilsonLow: r(lo, 4),
+        validationWilsonHigh: r(hi, 4),
+        baseRate: rule.base,
+        category: 'jugadores',
+        reason: `${pp.goals} goles en ${pp.apps} partidos (${pp.minutes}'); se le esperan ${pp.expMinutes} minutos y su equipo proyecta ${es(t === m.home ? P('shots').home : P('shots').away)} tiros.`,
+        player: { id: pp.player.id, name: pp.player.name, short: pp.player.short, teamId: t.id, position: pp.player.position, expMinutes: pp.expMinutes },
+        score: dailyScore(cal, vh / vn, vn, rule.base),
+      lift: r(vh / vn - rule.base, 4),
+      });
+    }
+  }
+
+  // mejores primero: como mucho 2 por categoría y 8 en total
+  const perCat = new Map<DailyCategory, number>();
+  const picks: DailyPick[] = [];
+  for (const pick of all.sort((a, b) => b.score! - a.score! || b.prob - a.prob)) {
+    const k = perCat.get(pick.category) ?? 0;
+    if (k >= 2 || picks.length >= 8) continue;
+    perCat.set(pick.category, k + 1);
+    picks.push(pick);
+  }
+  const tri = (k: StatProjection['key']) => ({ home: P(k).home, away: P(k).away, total: P(k).total });
+  const fav = q.p.home >= q.p.away ? hn : an;
+  const analysis = [
+    `${fav} es favorito (${Math.round(Math.max(q.p.home, q.p.away) * 100)}%); marcador más probable ${q.likelyScore} y ${es(q.xgHome + q.xgAway, 2)} goles esperados.`,
+    `Más de 2,5 goles: ${Math.round(q.over25 * 100)}% · ambos marcan: ${Math.round(q.btts * 100)}%.`,
+    `Tiros: ${es(P('shots').total)} previstos, ${es(P('shotsOnTarget').total)} a puerta (${hn} ${es(P('shotsOnTarget').home)} – ${es(P('shotsOnTarget').away)} ${an}).`,
+    `Córners: ${es(P('corners').total)} previstos (media de ${comp}: ${es(la.cornersPerMatch)}) · tarjetas: ${es(P('cards').total)} (media ${es(la.cardsPerMatch)}).`,
+    ((names: string[]) => (names.length > 1 ? `Jugadores: ${names.join(' y ')} son los rematadores con más minutos previstos.` : names.length ? `Jugadores: ${names[0]} es el rematador con más minutos previstos.` : undefined))(
+      picks.filter((x) => x.category === 'jugadores').map((x) => x.player!.short),
+    ),
+  ].filter((x): x is string => !!x);
+  return { picks, expected: { goals: { home: r(q.xgHome, 2), away: r(q.xgAway, 2), total: r(q.xgHome + q.xgAway, 2) }, shotsOnTarget: tri('shotsOnTarget'), shots: tri('shots'), corners: tri('corners'), cards: tri('cards'), fouls: tri('fouls') }, analysis };
+}
+
+const dailyRank = (m: MatchRec) => (m.compId === 'champions' ? 100 : COMPETITION_BY_ID.get(m.compId)!.tier);
+function dailyCombos(matches: { rec: MatchRec; dm: DailyMatch }[]): DailyCombo[] {
+  // solo partidos que no han empezado, del mejor al peor por su mejor pick
+  const pool = matches.filter((x) => x.rec.status === 'scheduled' && x.rec.ms > NOW_MS).sort((a, b) => b.dm.picks[0].score! - a.dm.picks[0].score!);
+  const build = (id: string, label: string, n: number, choose: (picks: DailyPick[], used: Set<DailyCategory>) => DailyPick): DailyCombo | undefined => {
+    if (pool.length < n) return undefined;
+    const used = new Set<DailyCategory>();
+    const legs = pool.slice(0, n).map(({ rec, dm }) => {
+      const pick = choose(dm.picks, used);
+      used.add(pick.category);
+      return { matchId: rec.id, home: rec.home.short, away: rec.away.short, compName: COMPETITION_BY_ID.get(rec.compId)!.shortName, pick };
+    });
+    const prob = legs.reduce((a, l) => a * (l.pick.calibratedProb ?? l.pick.prob), 1);
+    const combo: DailyCombo = { id, label, legs, prob: r(prob, 4), fairOdds: r(1 / prob, 3) };
+    if (legs.every((l) => l.pick.marketOdds)) combo.marketOdds = r(legs.reduce((a, l) => a * l.pick.marketOdds!, 1), 3);
+    return combo;
+  };
+  const byCal = (ps: DailyPick[]) => [...ps].sort((a, b) => (b.calibratedProb ?? b.prob) - (a.calibratedProb ?? a.prob));
+  return [
+    // mismo número de patas que el motor real (analytics/daily.ts COMBO_DEFS): 2, 3 y 4–5
+    build('segura', 'Combinada segura', 2, (ps) => byCal(ps).find((x) => x.marketOdds && (x.calibratedProb ?? x.prob) >= 0.9) ?? byCal(ps)[0]),
+    build('equilibrada', 'Combinada equilibrada', 3, (ps, used) => byCal(ps).find((x) => !used.has(x.category)) ?? byCal(ps)[0]),
+    build('atrevida', 'Combinada atrevida', 5, (ps, used) => byCal(ps).reverse().find((x) => !used.has(x.category)) ?? byCal(ps)[byCal(ps).length - 1]),
+  ].filter((x): x is DailyCombo => !!x);
+}
+
+const dailyDays: DailyDay[] = [];
+{
+  const todayKey = madridDay(NOW_MS);
+  const byDay = new Map<string, MatchRec[]>();
+  for (const m of MATCHES.filter((x) => (x.status === 'scheduled' || x.status === 'live') && x.ms < NOW_MS + 7 * DAY)) {
+    const k = madridDay(m.ms);
+    if (k < todayKey) continue;
+    byDay.set(k, [...(byDay.get(k) ?? []), m]);
+  }
+  for (const date of [...byDay.keys()].sort().slice(0, 4)) {
+    const recs = byDay.get(date)!.sort((a, b) => dailyRank(b) - dailyRank(a) || a.ms - b.ms || a.id.localeCompare(b.id));
+    const built = recs
+      .map((rec) => ({ rec, ...dailyPicksFor(rec) }))
+      .filter((x) => x.picks.length > 0)
+      .map((x) => ({ rec: x.rec, dm: { match: slimS(x.rec), picks: x.picks, expected: x.expected, analysis: x.analysis } satisfies DailyMatch }));
+    dailyDays.push({
+      date,
+      matches: built.map((x) => x.dm),
+      // uno por partido, del mejor al peor; como mucho 3 de la misma categoría para que el top no sea monótono. Solo
+      // partidos que aún no han empezado (como el motor real: los terminados o en juego no entran en el top)
+      top: (() => {
+        const perCat = new Map<DailyCategory, number>();
+        return built
+          .filter((x) => x.rec.status === 'scheduled' && x.rec.ms > NOW_MS)
+          .sort((a, b) => b.dm.picks[0].score! - a.dm.picks[0].score!)
+          .slice(0, 10)
+          .map((x) => {
+            const pick = x.dm.picks.find((p) => (perCat.get(p.category) ?? 0) < 3) ?? x.dm.picks[0];
+            perCat.set(pick.category, (perCat.get(pick.category) ?? 0) + 1);
+            return { matchId: x.rec.id, pick };
+          })
+          .sort((a, b) => b.pick.score! - a.pick.score!);
+      })(),
+      combos: dailyCombos(built),
+      counts: { matches: built.length, picks: sum(built.map((x) => x.dm.picks.length)), matchesAnalyzed: recs.length },
+    });
+  }
+}
+const DAILY_TRACK: Record<DailyCategory, [number, number, number]> = {
+  // aciertos, resueltos, tasa base (walk-forward mensual; cifras de prueba)
+  resultado: [1531, 1721, 0.905],
+  goles: [2447, 2742, 0.862],
+  tiros: [717, 817, 0.846],
+  corners: [542, 624, 0.854],
+  tarjetas: [626, 678, 0.938],
+  faltas: [38, 44, 0.83],
+  jugadores: [821, 940, 0.834],
+};
+const dailyFile: DailyFile = {
+  generatedAt: GENERATED_AT,
+  days: dailyDays,
+  categories: DAILY_ORDER.map((id) => ({ id, label: DAILY_LABEL[id] })),
+  track: {
+    overall: {
+      ...rec(sum(Object.values(DAILY_TRACK).map((x) => x[0])), sum(Object.values(DAILY_TRACK).map((x) => x[1])), sum(Object.values(DAILY_TRACK).map((x) => x[1])) + 21),
+      voids: 21,
+      from: iso(DAY0 - 170 * DAY),
+      to: iso(NOW_MS - DAY),
+      matches: 2984,
+    },
+    byCategory: DAILY_ORDER.map((category) => ({ category, label: DAILY_LABEL[category], baseRate: DAILY_TRACK[category][2], ...rec(DAILY_TRACK[category][0], DAILY_TRACK[category][1]) })),
+    combos: [
+      { id: 'segura', label: 'Combinada segura', days: 96, hits: 81, hitRate: r(81 / 96, 4), avgLegs: 2, avgFairOdds: 1.16 },
+      { id: 'equilibrada', label: 'Combinada equilibrada', days: 96, hits: 74, hitRate: r(74 / 96, 4), avgLegs: 3, avgFairOdds: 1.27 },
+      { id: 'atrevida', label: 'Combinada atrevida', days: 41, hits: 27, hitRate: r(27 / 41, 4), avgLegs: 4.9, avgFairOdds: 1.52 },
+    ],
+    baseline: confidenceFile.track.baseline,
+  },
+  note: 'Son selecciones muy probables con cuota baja: aciertan mucho porque son fáciles, no porque ganen a la casa. Los props de jugador suelen anularse si el jugador no participa: comprueba la alineación. Cada pata que añades a una combinada baja su probabilidad. No garantiza nada. Juego responsable, solo mayores de 18 años. (Datos simulados.)',
+};
+write('daily.json', dailyFile);
+
 // --- Portada
 const inDays = (m: MatchRec, d: number) => m.ms >= DAY0 + d * DAY && m.ms < DAY0 + (d + 1) * DAY;
 const today = MATCHES.filter((m) => inDays(m, 0)).sort((a, b) => a.ms - b.ms);
@@ -1835,6 +2535,36 @@ const homeFile: HomeFile = {
   hotPlayers: hot,
   highlights,
   modelHeadline: { matches: globalBt.matches, accuracy: globalBt.model.accuracy, rps: globalBt.model.rps, marketRps: globalBt.market?.rps },
+  topConfidence: (() => {
+    const seen = new Set<string>();
+    const validated = (p: ConfidencePick) => (p.validationN ?? 0) >= 50 && (p.validationHitRate ?? 0) >= 0.8;
+    return confPicks
+      .filter((x) => Date.parse(x.match.date) > NOW_MS && Date.parse(x.match.date) <= NOW_MS + 3 * DAY && validated(x.pick))
+      .sort((a, b) => b.pick.calibratedProb! - a.pick.calibratedProb!)
+      .filter((x) => (seen.has(x.match.id) ? false : (seen.add(x.match.id), true)))
+      .slice(0, 8)
+      .sort((a, b) => Date.parse(a.match.date) - Date.parse(b.match.date) || a.match.id.localeCompare(b.match.id));
+  })(),
+  daily: (() => {
+    // como el motor (publish/daily.ts, homeDaily): el primer día con top, es decir, con picks de partidos que aún no han
+    // empezado. A última hora los partidos de hoy ya han empezado y su top está vacío: la portada muestra el día siguiente
+    const d = dailyDays.find((x) => x.top.length > 0);
+    if (!d) return undefined;
+    const byId = new Map(d.matches.map((x) => [x.match.id, x.match]));
+    return { date: d.date, matches: d.counts.matches, picks: d.counts.picks, top: d.top.slice(0, 4).map((t) => ({ match: byId.get(t.matchId)!, pick: t.pick })) };
+  })(),
+  confidenceHeadline: {
+    hitRate: confidenceFile.track.holdout.hitRate,
+    picks: confidenceFile.track.holdout.n,
+    hits: confidenceFile.track.holdout.hits,
+    wilsonLow: confidenceFile.track.holdout.wilsonLow,
+    wilsonHigh: confidenceFile.track.holdout.wilsonHigh,
+    baselineRate: confidenceFile.track.baseline!.hitRate,
+    avgFairOdds: confidenceFile.track.avgFairOdds,
+    from: confidenceFile.track.holdout.from,
+    to: confidenceFile.track.holdout.to,
+    upcoming: confPicks.length,
+  },
 };
 write('home.json', homeFile);
 
@@ -1857,6 +2587,457 @@ const metaFile: MetaFile = {
   teams: metaTeams,
 };
 write('meta.json', metaFile);
+
+// --- Cuota alta 6+ (longshots.json + home.longshot)
+// Va al FINAL a propósito: los props de jugador (goleadores) consumen el generador aleatorio, y así no cambia ningún
+// archivo generado antes. home.json se reescribe con su bloque `longshot`.
+const LS_MIN = 6;
+const lsLeg = (m: MatchRec, market: string, selection: string, prob: number, marketOdds?: number, extra: Partial<LongshotLeg> = {}): LongshotLeg => ({
+  matchId: m.id,
+  compId: m.compId,
+  compName: COMPETITION_BY_ID.get(m.compId)!.name,
+  date: iso(m.ms),
+  home: ref(m.home),
+  away: ref(m.away),
+  market,
+  selection,
+  prob: r(prob, 4),
+  fairOdds: r(1 / r(prob, 4), 3),
+  ...(marketOdds ? { marketOdds: r(marketOdds, 2) } : {}),
+  ...extra,
+});
+const lsBet = (kind: LongshotKind, label: string, legs: LongshotLeg[], reason: string, result?: LongshotBet['result']): LongshotBet | undefined => {
+  const prob = legs.reduce((a, l) => a * l.prob, 1);
+  const marketOdds = legs.every((l) => l.marketOdds) ? r(legs.reduce((a, l) => a * l.marketOdds!, 1), 2) : undefined;
+  const fairOdds = r(1 / r(prob, 4), 3);
+  const displayOdds = marketOdds ?? fairOdds;
+  if (displayOdds < LS_MIN || prob < 0.02) return undefined;
+  const ev = marketOdds ? r(prob * marketOdds - 1, 4) : undefined;
+  const bet: LongshotBet = {
+    id: `${kind}-${legs.map((l) => l.matchId).join('-')}-${label.replace(/[^a-z0-9]+/gi, '').toLowerCase().slice(0, 16)}`,
+    kind,
+    label,
+    legs,
+    prob: r(prob, 4),
+    fairOdds,
+    displayOdds,
+    oneIn: Math.round(1 / prob),
+    score: r(clampN(35 + 260 * prob + (ev !== undefined ? 120 * ev : -4) - 2 * (legs.length - 1), 0, 100), 1),
+    reason,
+  };
+  if (marketOdds) bet.marketOdds = marketOdds;
+  if (ev !== undefined) bet.ev = ev;
+  if (result) {
+    bet.result = result;
+    if (legs.length === 1) legs[0].result = result;
+  }
+  return bet;
+};
+const lsPct = (p: number) => `${es(p * 100, 1)}%`;
+const SIDE_LABEL = { home: 'local', draw: 'empate', away: 'visitante' } as const;
+
+function longshotsFor(m: MatchRec): LongshotBet[] {
+  const out: (LongshotBet | undefined)[] = [];
+  const finished = m.status === 'finished';
+  if (finished && !m.pre) return [];
+  const p = finished ? m.pre! : predict(m).q.p;
+  const lam = finished ? { lambdaHome: m.lamH, lambdaAway: m.lamA, rho: -0.05 } : predict(m).lam;
+  const mat = scoreMatrix(lam.lambdaHome, lam.lambdaAway, lam.rho, 10);
+  const hn = m.home.short;
+  const an = m.away.short;
+  const actual = finished ? (m.hg! > m.ag! ? 'home' : m.hg! < m.ag! ? 'away' : 'draw') : undefined;
+  // 1) sorpresa: 1X2 con cuota >= 6 (la de la casa si existe; si no, la justa del modelo)
+  for (const side of ['home', 'away', 'draw'] as const) {
+    const odds = m.odds?.[side];
+    const prob = p[side];
+    if (!(prob > 0) || (odds ?? 1 / prob) < LS_MIN) continue;
+    const team = side === 'home' ? m.home : m.away;
+    const sel = side === 'draw' ? 'Empate' : `Gana ${team.short}`;
+    const implied = odds ? ` La casa paga ${es(odds, 2)}, como si fuera un ${lsPct(1 / odds)}.` : ' La fuente no publica cuota para este partido.';
+    out.push(
+      lsBet(
+        'sorpresa',
+        side === 'draw' ? `Sorpresa: empate en el ${hn}–${an}` : `Sorpresa: gana ${team.short}`,
+        [lsLeg(m, 'Resultado final (1X2)', sel, prob, odds)],
+        `El modelo da un ${lsPct(prob)} al ${SIDE_LABEL[side]} (Elo ${miles(elo.get(m.home.id))} frente a ${miles(elo.get(m.away.id))}).${implied}`,
+        actual ? (actual === side ? 'hit' : 'miss') : undefined,
+      ),
+    );
+  }
+  // 2) marcador exacto: el más probable (sin cuota de la casa: ESPN no la publica)
+  const ml = mostLikelyScore(mat);
+  out.push(
+    lsBet(
+      'marcador',
+      `Marcador exacto ${ml.home}-${ml.away}`,
+      [lsLeg(m, 'Resultado exacto', `${hn} ${ml.home}-${ml.away} ${an}`, ml.prob)],
+      `Goles esperados ${es(lam.lambdaHome, 2)}–${es(lam.lambdaAway, 2)}: el ${ml.home}-${ml.away} es el marcador más probable del modelo, y aun así sale ${lsPct(ml.prob)} de las veces.`,
+      finished ? (m.hg === ml.home && m.ag === ml.away ? 'hit' : 'miss') : undefined,
+    ),
+  );
+  // 3) otra: el favorito gana por 3 o más goles
+  const favHome = p.home >= p.away;
+  let big = 0;
+  mat.forEach((row, i) => row.forEach((v, j) => ((favHome ? i - j : j - i) >= 3 ? (big += v) : 0)));
+  if (big >= 0.04) {
+    const fav = favHome ? hn : an;
+    out.push(
+      lsBet(
+        'otro',
+        `${fav} gana por 3 o más goles`,
+        [lsLeg(m, 'Margen de victoria', `${fav} por 3 o más`, big)],
+        `${fav} es favorito (${lsPct(Math.max(p.home, p.away))}), pero ganar por tres goles o más solo pasa un ${lsPct(big)} de las veces según la matriz de marcadores.`,
+        finished ? ((favHome ? m.hg! - m.ag! : m.ag! - m.hg!) >= 3 ? 'hit' : 'miss') : undefined,
+      ),
+    );
+  }
+  // 4) goleador: el jugador con más opciones de marcar cuya cuota justa llega a 6 (solo partidos por jugar). UNO por
+  //    partido (el mejor de los dos equipos): la regla diaria del pipeline no repite partido dentro de un tipo.
+  if (!finished) {
+    const best = ([[m.home, lam.lambdaHome], [m.away, lam.lambdaAway]] as [TeamDef, number][])
+      .map(([t, l]) => ({ t, l, pp: propsFor(t, l).filter((x) => x.expMinutes >= 60 && x.pGoal <= 1 / LS_MIN && x.pGoal >= 0.08).sort((a, b) => b.pGoal - a.pGoal)[0] }))
+      .filter((x) => !!x.pp)
+      .sort((a, b) => b.pp!.pGoal - a.pp!.pGoal)
+      .slice(0, 1);
+    for (const { t, l, pp: p0 } of best) {
+      const pp = p0!;
+      out.push(
+        lsBet(
+          'goleador',
+          `Goleador: ${pp.player.short}`,
+          [lsLeg(m, 'Marca en cualquier momento', `${pp.player.short} marca`, pp.pGoal, undefined, { category: 'jugadores', player: { id: pp.player.id, name: pp.player.name, short: pp.player.short, teamId: t.id } })],
+          `${pp.goals} ${pp.goals === 1 ? 'gol' : 'goles'} en ${pp.apps} partidos (${miles(pp.minutes)}'); se le esperan ${pp.expMinutes} minutos y su equipo proyecta ${es(l, 2)} goles.`,
+        ),
+      );
+    }
+  }
+  return out.filter((x): x is LongshotBet => !!x);
+}
+
+/** Combinadas del día: patas de partidos DISTINTOS hasta llegar a cuota 6 (con y sin cuota de la casa en todas). */
+function longshotCombos(recs: MatchRec[]): LongshotBet[] {
+  const pool = recs.filter((m) => m.status === 'scheduled' && m.ms > NOW_MS);
+  const out: (LongshotBet | undefined)[] = [];
+  // a) favoritos 1X2 con cuota de la casa: favoritos moderados (50–70 %) hasta que la cuota total llega a 6 (máx. 4 patas)
+  const favs = pool
+    .filter((m) => m.odds?.home && m.odds?.away)
+    .map((m) => {
+      const q = predict(m).q.p;
+      const side = q.home >= q.away ? ('home' as const) : ('away' as const);
+      return { m, side, prob: q[side], odds: m.odds![side]! };
+    })
+    .filter((x) => x.prob >= 0.5 && x.prob <= 0.72)
+    .sort((a, b) => b.prob - a.prob);
+  const used = new Set<string>();
+  for (let c = 0; c < 2; c++) {
+    const pick: typeof favs = [];
+    let odds = 1;
+    for (const x of favs) {
+      if (used.has(x.m.id) || pick.length >= 4) continue;
+      pick.push(x);
+      odds *= x.odds;
+      if (odds >= LS_MIN) break;
+    }
+    if (odds < LS_MIN || pick.length < 2) break;
+    for (const x of pick) used.add(x.m.id);
+    const legs = pick.map((x) => lsLeg(x.m, 'Resultado final (1X2)', `Gana ${(x.side === 'home' ? x.m.home : x.m.away).short}`, x.prob, x.odds));
+    out.push(
+      lsBet(
+        'combinada',
+        `Combinada de ${pick.length} favoritos`,
+        legs,
+        `${pick.length} favoritos del ${lsPct(Math.min(...pick.map((x) => x.prob)))} al ${lsPct(Math.max(...pick.map((x) => x.prob)))}: juntos solo salen el ${lsPct(pick.reduce((a, x) => a * x.prob, 1))} de las veces y la casa cobra su margen en cada pata.`,
+      ),
+    );
+  }
+  // b) goles: más de 2,5 (con cuota de la casa si la hay) y ambos marcan (sin cuota): la cuota total es la justa
+  const goals = pool
+    .filter((m) => !used.has(m.id))
+    .map((m) => ({ m, q: predict(m).q }))
+    .filter((x) => x.q.btts >= 0.42)
+    .sort((a, b) => b.q.btts - a.q.btts);
+  const gl: LongshotLeg[] = [];
+  for (const [i, x] of goals.entries()) {
+    if (gl.length >= 4 || gl.reduce((a, l) => a * l.fairOdds, 1) >= LS_MIN) break;
+    gl.push(
+      i % 2 === 0 && x.m.odds?.over && x.m.odds.totalLine === 2.5
+        ? lsLeg(x.m, 'Total de goles: más/menos 2.5', 'Más de 2.5 goles', x.q.over25, x.m.odds.over)
+        : lsLeg(x.m, 'Ambos marcan', 'Sí', x.q.btts),
+    );
+  }
+  if (gl.length >= 2) {
+    out.push(
+      lsBet(
+        'combinada',
+        `Combinada de goles (${gl.length} partidos)`,
+        gl,
+        'Partidos con muchos goles esperados. Ambos marcan no tiene cuota de la casa en la fuente, así que la cuota total es la justa: compárala con la de tu casa.',
+      ),
+    );
+  }
+  return out.filter((x): x is LongshotBet => !!x);
+}
+
+const lsDays: LongshotFile['days'] = [];
+{
+  const todayKey = madridDay(NOW_MS);
+  for (const date of dailyDays.map((d) => d.date)) {
+    const recs = MATCHES.filter((m) => madridDay(m.ms) === date && (m.status !== 'finished' || date === todayKey) && m.status !== 'postponed' && m.status !== 'cancelled').sort(
+      (a, b) => dailyRank(b) - dailyRank(a) || a.ms - b.ms || a.id.localeCompare(b.id),
+    );
+    const all = [...longshotCombos(recs), ...recs.flatMap(longshotsFor)].sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+    // variedad: primero las 2 mejores de cada tipo, luego el resto por puntuación (máx. 4 por tipo y 12 en total)
+    const chosen = new Set<LongshotBet>();
+    const perKind = new Map<LongshotKind, number>();
+    const take = (b: LongshotBet, cap: number) => {
+      const k = perKind.get(b.kind) ?? 0;
+      if (chosen.has(b) || k >= cap || chosen.size >= 12) return;
+      perKind.set(b.kind, k + 1);
+      chosen.add(b);
+    };
+    // una ya resuelta (partido terminado hoy) para que la página enseñe también el ✓/✗
+    const settled = all.find((b) => b.result);
+    if (settled) take(settled, 2);
+    for (const b of all) take(b, 2);
+    for (const b of all) take(b, 4);
+    lsDays.push({ date, bets: all.filter((b) => chosen.has(b)) });
+  }
+}
+// historial walk-forward (cifras de prueba realistas: con cuota alta casi todo pierde y el modelo es algo optimista).
+// 'otro' no pasa la validación (muestra pequeña), como en producción: no se publica y sus apuestas no salen en los días.
+const LS_EXCLUDED: Partial<Record<LongshotKind, string>> = { otro: 'sin muestra suficiente fuera de muestra (44 apuestas resueltas; se exigen 100)' };
+for (const d of lsDays) d.bets = d.bets.filter((b) => !LS_EXCLUDED[b.kind]);
+const LS_TRACK: [LongshotKind, string, number, number, number, number, number, [number, number, number] | undefined, number][] = [
+  // tipo, etiqueta, apuestas, aciertos, nulas, esperado, cuota media, ROI [apuestas, apostado, beneficio], peor racha
+  ['combinada', 'Combinadas', 412, 47, 0, 0.128, 8.6, [288, 288, -61.4], 37],
+  ['sorpresa', 'Sorpresas', 236, 30, 0, 0.142, 7.3, [236, 236, -38.9], 29],
+  ['marcador', 'Marcador exacto', 318, 33, 0, 0.112, 9.1, undefined, 41],
+  ['goleador', 'Goleador', 274, 36, 13, 0.139, 7.4, undefined, 24],
+  ['otro', 'Otras', 44, 4, 0, 0.121, 8.2, undefined, 18],
+];
+const longshotsFile: LongshotFile = {
+  generatedAt: GENERATED_AT,
+  minOdds: LS_MIN,
+  days: lsDays,
+  track: {
+    from: iso(DAY0 - 170 * DAY),
+    to: iso(NOW_MS - DAY),
+    byKind: LS_TRACK.map(([kind, label, bets, hits, voids, exp, avgOdds, roi, streak]) => {
+      const settled = bets - voids;
+      const [lo, hi] = wilsonInterval(hits, settled);
+      const rec: LongshotRecord = { kind, label, bets, hits, hitRate: r(hits / settled, 4), wilsonLow: r(lo, 4), wilsonHigh: r(hi, 4), expectedHitRate: exp, avgOdds, longestLosingStreak: streak };
+      if (roi) rec.roi = { bets: roi[0], staked: roi[1], profit: roi[2], roi: r(roi[2] / roi[1], 4) };
+      if (voids) rec.voids = voids;
+      if (LS_EXCLUDED[kind]) rec.excluded = LS_EXCLUDED[kind];
+      return rec;
+    }),
+    // misma banda y anchura que el pipeline (0,05–0,25, bins de 0,05)
+    calibration: [
+      { from: 0.05, to: 0.1, predicted: 0.079, observed: 0.071, n: 312 },
+      { from: 0.1, to: 0.15, predicted: 0.122, observed: 0.113, n: 498 },
+      { from: 0.15, to: 0.2, predicted: 0.171, observed: 0.162, n: 241 },
+      { from: 0.2, to: 0.25, predicted: 0.223, observed: 0.219, n: 167 },
+    ],
+  },
+  note: 'Con cuota 6 o más, la mayoría de estas apuestas pierden. En las combinadas, el margen de la casa se cobra en cada pata. Los goleadores suelen anularse si el jugador no juega. No es un consejo de apuesta. Juego responsable, solo mayores de 18 años. (Datos simulados.)',
+};
+write('longshots.json', longshotsFile);
+{
+  // home.json con el avance de «Cuota alta 6+»: la mejor apuesta aún por jugar de hoy (o del siguiente día con apuestas)
+  const d = lsDays.find((x) => x.bets.some((b) => !b.result && b.legs.every((l) => Date.parse(l.date) > NOW_MS)));
+  const best = d?.bets.find((b) => !b.result && b.legs.every((l) => Date.parse(l.date) > NOW_MS));
+  if (d && best) {
+    homeFile.longshot = { date: d.date, bets: d.bets.length, best };
+    bytes -= fs.statSync(path.join(OUT, 'home.json')).size;
+    files--;
+    write('home.json', homeFile);
+  }
+}
+
+// --- Combinada 6 (combo6.json + home.combo6)
+// Va al FINAL (después de «Cuota alta 6+») por la misma razón: no cambia ningún archivo generado antes. Las patas salen
+// de las predicciones de prueba (1X2 y matriz de marcadores) y de medias sintéticas de córners, tarjetas, tiros y
+// faltas; la combinada se elige con el MISMO buscador que producción (pipeline/analytics/combo6.ts).
+{
+  const C6_DISP = 30;
+  const c6Ou = (mean: number, line: number) => overUnderFromDist(nbPmfArray(mean, C6_DISP, 80), line);
+  const c6Pct = (x: number) => `${Math.round(x * 100)} %`;
+  type C6Raw = { category: Combo6Category; family: ConfidenceFamily; marketId: string; market: string; selection: string; prob: number; odds?: number; source?: Combo6OddsSource; reason: string; hit?: boolean };
+  const c6Reasons = new Map<string, string>();
+  /** Patas candidatas de un partido (una por categoría: la más eficiente dentro de la banda 70–88 %). */
+  function c6Legs(m: MatchRec, settled: boolean): Combo6EngineLeg[] {
+    const pr = predict(m);
+    const p = settled && m.pre ? m.pre : pr.q.p;
+    const lh = settled ? m.lamH : pr.lam.lambdaHome;
+    const la = settled ? m.lamA : pr.lam.lambdaAway;
+    const mat = scoreMatrix(lh, la, -0.05, 10);
+    const H = m.home.short;
+    const A = m.away.short;
+    const hg = m.hg ?? 0;
+    const ag = m.ag ?? 0;
+    const st = m.stats;
+    const sum = (k: keyof TeamMatchStatsPublic) => (st && typeof st.home[k] === 'number' && typeof st.away[k] === 'number' ? (st.home[k] as number) + (st.away[k] as number) : undefined);
+    const raw: C6Raw[] = [];
+    const favHome = p.home >= p.away;
+    const dcOdds = m.odds?.home && m.odds?.draw && m.odds?.away ? 1 / (1 / (favHome ? m.odds.home : m.odds.away) + 1 / m.odds.draw) : undefined;
+    const outcome = hg > ag ? 'home' : hg < ag ? 'away' : 'draw';
+    raw.push({
+      category: 'ganador', family: 'dc', marketId: 'dc', market: 'Doble oportunidad', selection: favHome ? `${H} o empate (1X)` : `Empate o ${A} (X2)`,
+      prob: (favHome ? p.home : p.away) + p.draw, odds: dcOdds, source: dcOdds ? 'derivada' : undefined,
+      reason: `Probabilidades del modelo: ${H} ${c6Pct(p.home)}, empate ${c6Pct(p.draw)}, ${A} ${c6Pct(p.away)}.`, hit: outcome !== (favHome ? 'away' : 'home'),
+    });
+    const favOdds = favHome ? m.odds?.home : m.odds?.away;
+    raw.push({
+      category: 'ganador', family: '1x2-fav', marketId: '1x2', market: 'Resultado final (1X2)', selection: `Gana ${favHome ? H : A}`,
+      prob: favHome ? p.home : p.away, odds: favOdds, source: favOdds ? 'casa' : undefined,
+      reason: `El modelo le da un ${c6Pct(favHome ? p.home : p.away)} de ganar (empate ${c6Pct(p.draw)}).`, hit: outcome === (favHome ? 'home' : 'away'),
+    });
+    let o15 = 0;
+    let u45 = 0;
+    mat.forEach((row, i) => row.forEach((v, j) => ((i + j >= 2 ? (o15 += v) : 0), i + j <= 4 ? (u45 += v) : 0)));
+    const goalsTxt = `Se esperan ${es(lh + la, 2)} goles (${es(lh, 2)} + ${es(la, 2)}).`;
+    raw.push({ category: 'goles', family: 'ou-1.5-over', marketId: 'ou-1.5', market: 'Más/Menos 1.5 goles', selection: 'Más de 1.5 goles', prob: o15, reason: goalsTxt, hit: hg + ag >= 2 });
+    raw.push({ category: 'goles', family: 'ou-4.5-under', marketId: 'ou-4.5', market: 'Más/Menos 4.5 goles', selection: 'Menos de 4.5 goles', prob: u45, reason: goalsTxt, hit: hg + ag <= 4 });
+    const tot = lh + la;
+    const stat = (category: Combo6Category, family: ConfidenceFamily, prefix: string, word: string, label: string, mean: number, line: number, side: 'over' | 'under', actual: number | undefined) => {
+      const q = c6Ou(mean, line)[side];
+      raw.push({
+        category, family, marketId: `${prefix}-ou-${line}`, market: `${label}: más/menos ${line}`, selection: `${side === 'over' ? 'Más' : 'Menos'} de ${line} ${word}`,
+        prob: q, reason: `Se esperan ${es(mean)} ${word}.`, hit: actual === undefined ? undefined : side === 'over' ? actual > line : actual < line,
+      });
+    };
+    stat('corners', 'corners-over-7.5', 'corners', 'córners', 'Córners', 9.4 + 0.6 * (tot - 2.6), 7.5, 'over', sum('corners'));
+    const yr = sum('yellow');
+    const rr = sum('red');
+    stat('tarjetas', 'cards-under-5.5', 'cards', 'tarjetas', 'Tarjetas', 4.4 - 0.3 * (tot - 2.6), 5.5, 'under', yr === undefined ? undefined : yr + (rr ?? 0));
+    stat('tiros-puerta', 'sot-under-11.5', 'sot', 'tiros a puerta', 'Tiros a puerta', 8.8 + 1.6 * (tot - 2.6), 11.5, 'under', sum('shotsOnTarget'));
+    stat('tiros', 'shots-over-21.5', 'shots', 'tiros', 'Tiros', 24.6 + 2.5 * (tot - 2.6), 21.5, 'over', sum('shots'));
+    stat('faltas', 'fouls-under-27.5', 'fouls', 'faltas', 'Faltas', 23.8 - 0.8 * (tot - 2.6), 27.5, 'under', sum('fouls'));
+    const best = new Map<Combo6Category, Combo6EngineLeg>();
+    for (const x of raw) {
+      if (!(x.prob >= LEG_MIN_PROB && x.prob <= LEG_MAX_PROB)) continue;
+      if (settled && x.hit === undefined) continue;
+      const prob = r(x.prob, 4);
+      const book = x.odds && x.odds > 1 ? x.odds : 1 / prob / (1 + MARGIN_EST[x.category]);
+      const source: Combo6OddsSource = x.odds && x.odds > 1 ? x.source! : 'estimada';
+      const leg: Combo6EngineLeg = {
+        match: { matchId: m.id, compId: m.compId, date: iso(m.ms), tier: COMPETITION_BY_ID.get(m.compId)?.tier ?? 5 },
+        category: x.category, family: x.family, marketId: x.marketId, market: x.market, selection: x.selection,
+        settle: { kind: 'outcome', win: ['home'] }, segment: m.odds ? 'mercado' : 'estadistico',
+        rawProb: prob, prob, fairOdds: 1 / prob, bookOdds: r(book, 3), oddsSource: source, estimated: source !== 'casa',
+      };
+      if (settled) leg.result = x.hit ? 'hit' : 'miss';
+      c6Reasons.set(`${m.id}|${x.marketId}`, x.reason);
+      const prev = best.get(x.category);
+      if (!prev || legRatio(leg) < legRatio(prev)) best.set(x.category, leg);
+    }
+    return [...best.values()];
+  }
+  const recById = new Map(MATCHES.map((m) => [m.id, m]));
+  const c6Public = (c: Combo6EngineCombo, date: string, scope: string): Combo6Combo => {
+    const legs: Combo6Leg[] = c.legs.map((l) => {
+      const m = recById.get(l.match.matchId)!;
+      const leg: Combo6Leg = {
+        matchId: m.id, compId: m.compId, compName: COMPETITION_BY_ID.get(m.compId)!.name, kickoff: iso(m.ms), home: ref(m.home), away: ref(m.away),
+        category: l.category, marketId: l.marketId, market: l.market, selection: l.selection, prob: l.prob, fairOdds: r(1 / l.prob, 3),
+        bookOdds: l.bookOdds, bookOddsEstimated: l.estimated, oddsSource: l.oddsSource,
+      };
+      const why = c6Reasons.get(`${m.id}|${l.marketId}`);
+      if (why && !l.result) leg.reason = why;
+      if (l.result) leg.result = l.result;
+      return leg;
+    });
+    const prob = legs.reduce((a, l) => a * l.prob, 1);
+    const book = legs.reduce((a, l) => a * l.bookOdds, 1);
+    const out: Combo6Combo = {
+      id: `c6-${scope}-${date}-${legs.map((l) => l.matchId).join('-')}`, date, scope,
+      label: scope === 'todas' ? 'Combinada 6 del día' : `Combinada 6 · ${COMPETITION_BY_ID.get(scope)!.shortName}`,
+      legs, prob: r(prob, 6), fairOdds: r(1 / prob, 3), bookOdds: r(book, 3), estimatedLegs: legs.filter((l) => l.bookOddsEstimated).length,
+      oneIn: Math.round(1 / prob), ev: r(prob * book - 1, 6), categories: new Set(legs.map((l) => l.category)).size,
+      firstKickoff: legs[0].kickoff, lastKickoff: legs[legs.length - 1].kickoff,
+    };
+    if (legs.every((l) => l.result)) out.result = legs.some((l) => l.result === 'miss') ? 'miss' : 'hit';
+    return out;
+  };
+  const c6Days: Combo6Day[] = [];
+  const todayKey = madridDay(NOW_MS);
+  const open = MATCHES.filter((m) => m.status === 'scheduled' && m.ms > NOW_MS && madridDay(m.ms) >= todayKey);
+  const dates = [...new Set(open.map((m) => madridDay(m.ms)))].sort().slice(0, 4);
+  dates.forEach((date, k) => {
+    let recs = open.filter((m) => madridDay(m.ms) === date).sort((a, b) => a.ms - b.ms || a.id.localeCompare(b.id));
+    // el último día, con pocos partidos: se publica sin combinada y con el motivo (como un lunes con 3 partidos)
+    if (k === dates.length - 1 && dates.length > 1) recs = recs.slice(0, 3);
+    const legs = recs.flatMap((m) => c6Legs(m, false));
+    const dc = dayCombos(legs, { continental: ['champions'] });
+    const day: Combo6Day = { date, byCompetition: [], counts: { matches: recs.length, eligibleMatches: new Set(legs.map((l) => l.match.matchId)).size, candidateLegs: legs.length } };
+    if (dc.main.combo) day.main = c6Public(dc.main.combo, date, 'todas');
+    else day.reason = dc.main.reason;
+    for (const x of dc.byCompetition) if (x.search.combo) day.byCompetition.push(c6Public(x.search.combo, date, x.compId));
+    c6Days.push(day);
+  });
+  // historial: las últimas combinadas resueltas con los partidos terminados de prueba; cifras globales realistas
+  const finishedByDay = new Map<string, MatchRec[]>();
+  for (const m of MATCHES) {
+    if (m.status !== 'finished' || !m.pre || m.ms > NOW_MS - 3 * 3_600_000) continue;
+    const k = madridDay(m.ms);
+    finishedByDay.set(k, [...(finishedByDay.get(k) ?? []), m]);
+  }
+  const recent: Combo6Combo[] = [];
+  for (const date of [...finishedByDay.keys()].sort().reverse()) {
+    if (recent.length >= 14) break;
+    const s = searchCombo6(finishedByDay.get(date)!.flatMap((m) => c6Legs(m, true)));
+    if (s.combo) recent.push(c6Public(s.combo, date, 'todas'));
+  }
+  const C6_HITS = 9;
+  const C6_SETTLED = 97;
+  const [c6lo, c6hi] = wilsonInterval(C6_HITS, C6_SETTLED);
+  const C6_CATS: [Combo6Category, number, number, number][] = [
+    ['ganador', 131, 101, 0.758],
+    ['goles', 168, 115, 0.721],
+    ['corners', 31, 25, 0.792],
+    ['tiros-puerta', 122, 87, 0.719],
+    ['tiros', 84, 66, 0.731],
+    ['tarjetas', 33, 22, 0.721],
+    ['faltas', 78, 54, 0.724],
+  ];
+  const combo6: Combo6File = {
+    generatedAt: GENERATED_AT,
+    rule: {
+      targetMin: TARGET_MIN, targetMax: TARGET_MAX, legMinProb: LEG_MIN_PROB, legMaxProb: LEG_MAX_PROB, minLegs: MIN_LEGS, maxLegs: MAX_LEGS,
+      minCategories: MIN_CATEGORIES, maxPerCategory: MAX_PER_CATEGORY,
+      margins: { ganador: 0.05, goles: 0.05, corners: 0.07, 'tiros-puerta': 0.07, tiros: 0.07, tarjetas: 0.07, faltas: 0.07 },
+    },
+    days: c6Days,
+    history: {
+      from: iso(DAY0 - 170 * DAY).slice(0, 10), to: iso(DAY0 - DAY).slice(0, 10), days: 150, combos: 99, settled: C6_SETTLED, hits: C6_HITS, voids: 2,
+      hitRate: r(C6_HITS / C6_SETTLED, 5), wilsonLow: r(Math.min(c6lo, C6_HITS / C6_SETTLED), 4), wilsonHigh: r(c6hi, 4), expectedHitRate: 0.1118,
+      avgLegs: 6.96, avgBookOdds: 6.02, avgFairOdds: 8.94, longestLosingStreak: 27,
+      byCategory: C6_CATS.map(([category, legs, hits, exp]) => ({ category, label: CATEGORY_LABEL[category], legs, hits, hitRate: r(hits / legs, 5), expectedHitRate: exp })),
+      recent,
+    },
+    note:
+      'Combinada de mercados mezclados con cuota total entre 6 y 8 y la mayor probabilidad posible según el modelo. No es una apuesta con ventaja: el margen de la casa se paga en cada pata y se multiplica. La mayoría de las cuotas son ESTIMADAS (la justa menos un margen típico): compara con tu casa. Sin ROI: no hay precios reales de la mayoría de las patas. Juego responsable, solo mayores de 18 años (+18). (Datos simulados.)',
+  };
+  write('combo6.json', combo6);
+  const hd = c6Days.find((d) => d.main && Date.parse(d.main.firstKickoff) > NOW_MS);
+  if (hd?.main) {
+    homeFile.combo6 = { date: hd.date, combo: hd.main };
+    bytes -= fs.statSync(path.join(OUT, 'home.json')).size;
+    files--;
+    write('home.json', homeFile);
+  }
+}
+
+// --- Aprendizaje (learning.json + home.learning): registro en vivo sintético, backtest, dos rondas de autoajuste (una
+// con una adopción y otra sin ninguna) y builds casi horarios. Al FINAL: no cambia ningún archivo generado antes.
+{
+  const learning = mockLearningFile(NOW, { generatedAt: GENERATED_AT });
+  write('learning.json', learning);
+  homeFile.learning = homeLearning(learning);
+  bytes -= fs.statSync(path.join(OUT, 'home.json')).size;
+  files--;
+  write('home.json', homeFile);
+}
 
 console.log(
   `[mock-data] ${files} archivos (${(bytes / 1024).toFixed(0)} KB) en ${path.relative(process.cwd(), OUT)} · ` +

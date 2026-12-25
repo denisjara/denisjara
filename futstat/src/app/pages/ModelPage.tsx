@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMediaQuery } from '../lib/hooks';
-import { Activity, BookOpen, CircleAlert, FlaskConical, Gauge, Layers, ListChecks, Scale, SlidersHorizontal, Sigma, Target, TrendingUp } from 'lucide-react';
+import { Activity, ArrowRight, BookOpen, CircleAlert, FlaskConical, Gauge, GraduationCap, Layers, ListChecks, Scale, SlidersHorizontal, Sigma, Target, TrendingUp } from 'lucide-react';
 import type { BacktestSummary, ModelFile } from '../../types/data';
 import { Card, DataTable, Disclaimer, EmptyState, ErrorState, KpiTile, PageHeader, PageSkeleton, Section, SegmentedControl, TabPanel, Tabs, cx, useUrlTab, type Column } from '../components';
 import { useMeta, useModel } from '../lib/data';
@@ -429,6 +430,13 @@ function MethodologyTab({ data }: { data: ModelFile }) {
       <div className="grid gap-10 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] xl:gap-6">
         <Section id="parametros" eyebrow="Configuración actual" title="Parámetros" icon={<SlidersHorizontal />}>
           <ParametersTable parameters={data.parameters} />
+          <p className="mt-3 text-[12px] text-ink-3">
+            Varios ajustes internos del modelo se revisan cada semana con una regla fija y solo cambian si la evidencia lo pide:{' '}
+            <Link to="/aprendizaje" className="link">
+              ver las revisiones en Aprendizaje
+            </Link>
+            .
+          </p>
         </Section>
         <Section id="glosario" eyebrow="Métricas" title="Glosario" icon={<ListChecks />}>
           <Card pad="lg">
@@ -474,6 +482,11 @@ export default function ModelPage() {
             </>
           )}
           <span>Ensamble Dixon-Coles + Elo + mercado</span>
+          <Link to="/aprendizaje" className="link inline-flex items-center gap-1">
+            <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+            ¿Mejora con el tiempo? Registro en vivo y ajustes automáticos
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Link>
         </div>
         <Tabs
           idBase="modelo"

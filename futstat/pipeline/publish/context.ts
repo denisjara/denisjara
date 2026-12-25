@@ -6,9 +6,11 @@
  * Sin fuga de información en el backtest: Elo pre-partido, Dixon-Coles re-ajustado cada semana con partidos
  * anteriores y, por competición, parámetros de empate del Elo, coeficientes Elo→goles y medias de goles ajustados
  * SOLO con partidos anteriores al inicio de la temporada evaluada (ctx.preSeason). Lo único que usa información
- * posterior es la asignación de liga doméstica de cada equipo (homeLeague), que solo decide qué modelo se usa.
+ * posterior es la asignación de liga doméstica de cada equipo (homeLeague), que solo decide qué modelo se usa (en
+ * las temporadas pasadas del banco, ni eso: se usa la de esa temporada, homeLeagueFor).
  */
 import type {
+  ConfidencePick,
   LeagueAverages,
   MatchSummary,
   Prob1X2,
@@ -19,6 +21,7 @@ import type {
 } from '../../src/types/data';
 import { fitEloDrawParams, type DCModel } from '../../src/lib/models';
 import { MODEL, RESULTS_DAYS, UPCOMING_DAYS, type CompetitionConfig } from '../config';
+import { modelParam } from '../learning/overrides';
 import type { CompetitionStore, MatchRecord, PlayerLine } from '../types';
 import {
   buildModelSuite,
@@ -29,11 +32,26 @@ import {
   type EloGoalCoeffs,
   type ModelSuite,
 } from '../analytics/ratings';
-import { contextFor, predictProbsOnly, type PredictContext, type PredictionResult, type ProbsOnlyResult } from '../analytics/predict';
+import {
+  componentRow,
+  contextFor,
+  predictComponents,
+  predictProbsFromComponents,
+  predictProbsOnly,
+  type PredictComponents,
+  type PredictContext,
+  type PredictionResult,
+  type ProbsOnlyResult,
+} from '../analytics/predict';
 import { walkForwardDC } from '../analytics/backtest';
 import { eloPercentile } from '../analytics/popularity';
-import { buildStatContext, type StatContext } from '../analytics/projections';
+import { buildStatContext, expectedPairs, projectMatchStats, type StatContext, type StatKey, type TeamStatDists } from '../analytics/projections';
+import { refereeMultipliers, refereeOptions, type RefereeMemo } from '../analytics/referee';
+import type { OppFactorCache } from '../analytics/playerFactors';
+import { settleDataOf } from '../analytics/settle';
 import type { XgMap } from '../analytics/teamStats';
+import { blendParts, preMatchView, type ComponentRow, type ModelVariant, type StatPairs, type WalkForwardRow } from '../experiments/types';
+import { historyView, type HistorySource } from '../experiments/history';
 import { DAY_MS, pushTo } from './util';
 
 /** Partidos programados cuya hora de inicio pasó hace menos de esto siguen contando como próximos. */
@@ -52,6 +70,21 @@ export interface BuildOptions {
   /** menos iteraciones (simulación, re-ajustes walk-forward) para depurar */
   fast?: boolean;
   log?: (msg: string) => void;
+  /** variante del banco de pruebas (pipeline/experiments); sin ella (o vacía), producción */
+  variant?: ModelVariant;
+  /**
+   * (banco de pruebas) modelos actuales ya ajustados con LOS MISMOS stores, fecha y ganchos elo/dc de la variante:
+   * se reutilizan en lugar de recalcularlos
+   */
+  suite?: ModelSuite;
+  /**
+   * (SOLO banco de pruebas; el build nunca lo usa) fecha ISO desde la que el walk-forward predice también los partidos
+   * terminados de temporadas PASADAS (ventana `prev` del banco). Sin fuga: Dixon-Coles walk-forward adicional desde esa
+   * fecha (solo para partidos anteriores al inicio del walk-forward de producción), parámetros de pretemporada con
+   * corte en el primer partido de cada temporada pasada y estadísticas con los partidos de esa temporada. Las
+   * predicciones de la temporada actual no cambian (salvo con un combinador de variante, que ve también estas filas).
+   */
+  pastSeasonsFrom?: string;
 }
 
 export interface WfPrediction {
@@ -121,6 +154,23 @@ export interface BuildContext {
   wfTimeline: Map<string, { t: number; model: DCModel }[]>;
   /** predicción pre-partido (walk-forward) de cada partido terminado de la temporada actual */
   wf: Map<string, WfPrediction>;
+  /** variante del banco de pruebas (undefined = producción) */
+  variant?: ModelVariant;
+  /** (solo banco) inicio (ms) de las predicciones walk-forward de temporadas pasadas (BuildOptions.pastSeasonsFrom) */
+  pastSeasonsFrom?: number;
+  /**
+   * (solo banco) Dixon-Coles walk-forward adicional desde pastSeasonsFrom: se usa SOLO para partidos anteriores a
+   * `before` (inicio del walk-forward de producción), así las predicciones posteriores no cambian
+   */
+  wfPast?: { before: number; models: Map<string, Map<string, DCModel>>; timeline: Map<string, { t: number; model: DCModel }[]> };
+  /** (solo banco) «compId|temporada» → parámetros con corte en el primer partido de esa temporada pasada */
+  pastPreSeason: Map<string, PreSeasonParams | undefined>;
+  /** (solo banco) temporada pasada → liga doméstica de cada equipo EN ESA temporada (homeLeagueFor; perezoso) */
+  pastHomeLeague?: Map<number, Map<string, string>>;
+  /** partidos por equipo/competición + Elo: vistas del pasado (contracción del total de producción y ganchos de la variante) */
+  history: HistorySource;
+  /** ensamble del combinador de la variante en el walk-forward (solo variantes con `combine`) */
+  wfCombined: Map<string, { p: Prob1X2; over25?: number }>;
   /** λ pre-partido de los partidos terminados (proxy de xG) */
   xg: XgMap;
   upcomingIds: Set<string>;
@@ -135,6 +185,17 @@ export interface BuildContext {
   compAverages: Map<string, LeagueAverages>;
   compStandings: Map<string, StandingGroup[]>;
   baseContexts: Map<string, PredictContext>;
+  /** medias de la competición por (corte, estadística, competición, temporada) del factor árbitro (analytics/referee.ts) */
+  refereeMemo: RefereeMemo;
+  /** contextos de estadísticas de los factores del rival de las props por (competición, temporada, día, equipos) */
+  oppFactorCache: OppFactorCache;
+  /**
+   * pronósticos de alta confianza (publish/confidence.ts, antes de construir cualquier MatchSummary): partidos próximos
+   * (reglas de producción) → `prediction.safe` y MatchFile.confidence
+   */
+  confidencePicks?: Map<string, ConfidencePick[]>;
+  /** partidos terminados recientes: picks walk-forward del holdout ya resueltos (MatchFile.confidence con `result`) */
+  confidenceSettled?: Map<string, ConfidencePick[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +268,13 @@ function betterRef(a: TeamRef | undefined, b: TeamRef): TeamRef {
 /** Ids aptos para nombres de archivo publicados (ESPN usa números; cualquier otra cosa se descarta). */
 const SAFE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const safeId = (x: unknown): x is string => typeof x === 'string' && SAFE_ID.test(x);
+
+/** Partidos de cada árbitro (cualquier estado, cronológicos): vista HistoryView.refereeMatches de las variantes. */
+function byReferee(all: MatchRecord[]): Map<string, MatchRecord[]> {
+  const out = new Map<string, MatchRecord[]>();
+  for (const m of all) if (m.referee?.id) pushTo(out, m.referee.id, m);
+  return out;
+}
 
 export function createContext(opts: BuildOptions): BuildContext {
   const log = opts.log ?? (() => {});
@@ -282,7 +350,7 @@ export function createContext(opts: BuildOptions): BuildContext {
   }
 
   // ---- modelos a fecha actual
-  const suite = buildModelSuite([...stores.values()], opts.configs, refDate);
+  const suite = opts.suite ?? buildModelSuite([...stores.values()], opts.configs, refDate, opts.variant);
   const ratings = suite.eloBuild.elo.ratings();
   // selecciones: equipos que solo aparecen en competiciones de selecciones (fuera del ranking de clubes)
   const nationalComps = new Set(opts.configs.filter((c) => isNationalTeamComp(c)).map((c) => c.id));
@@ -335,6 +403,11 @@ export function createContext(opts: BuildOptions): BuildContext {
     wfModels: new Map(),
     wfTimeline: new Map(),
     wf: new Map(),
+    variant: opts.variant,
+    pastSeasonsFrom: opts.pastSeasonsFrom ? Date.parse(opts.pastSeasonsFrom) : undefined,
+    pastPreSeason: new Map(),
+    history: { matchesByTeam, matchesByComp, elo: suite.eloBuild.elo, linesByTeam, matchesByReferee: byReferee(allMatches) },
+    wfCombined: new Map(),
     xg: new Map(),
     upcomingIds,
     liveIds,
@@ -346,6 +419,8 @@ export function createContext(opts: BuildOptions): BuildContext {
     compAverages: new Map(),
     compStandings: new Map(),
     baseContexts: new Map(),
+    refereeMemo: new Map(),
+    oppFactorCache: new Map(),
   };
 }
 
@@ -358,6 +433,10 @@ export function baseContext(ctx: BuildContext, comp: CompetitionConfig): Predict
   let c = ctx.baseContexts.get(comp.id);
   if (!c) {
     c = contextFor(ctx.suite, comp, ctx.configById);
+    // historial: contracción del total de producción (media de goles de la competición antes de cada partido) y
+    // ganchos de la variante
+    c.history = ctx.history;
+    if (ctx.variant) c.variant = ctx.variant;
     ctx.baseContexts.set(comp.id, c);
   }
   return c;
@@ -365,7 +444,8 @@ export function baseContext(ctx: BuildContext, comp: CompetitionConfig): Predict
 
 /** Último modelo walk-forward de una liga usado en o antes del instante t (sin fuga: se ajustó con datos anteriores). */
 export function wfModelAt(ctx: BuildContext, leagueId: string, t: number): DCModel | undefined {
-  const tl = ctx.wfTimeline.get(leagueId);
+  // (solo banco) antes del walk-forward de producción, el adicional de temporadas pasadas
+  const tl = ctx.wfPast && t < ctx.wfPast.before ? ctx.wfPast.timeline.get(leagueId) : ctx.wfTimeline.get(leagueId);
   if (!tl?.length || tl[0].t > t) return undefined;
   let lo = 0;
   let hi = tl.length - 1;
@@ -387,20 +467,26 @@ export function wfContext(ctx: BuildContext, m: MatchRecord): PredictContext {
   const t = Date.parse(m.date);
   const dc = new Map<string, DCModel>();
   if (comp.kind === 'league') {
-    const own = ctx.wfModels.get(comp.id)?.get(m.id) ?? wfModelAt(ctx, comp.id, t);
+    const past = ctx.wfPast && t < ctx.wfPast.before ? ctx.wfPast.models.get(comp.id)?.get(m.id) : undefined;
+    const own = past ?? ctx.wfModels.get(comp.id)?.get(m.id) ?? wfModelAt(ctx, comp.id, t);
     if (own) dc.set(comp.id, own);
   }
+  // liga doméstica a la fecha del partido (en temporadas pasadas, la de esa temporada: ver homeLeagueFor)
+  const homeLeague = homeLeagueFor(ctx, m);
   for (const team of [m.home.id, m.away.id]) {
-    const lg = ctx.suite.eloBuild.homeLeague.get(team);
+    const lg = homeLeague.get(team);
     if (!lg || dc.has(lg)) continue;
     const mod = wfModelAt(ctx, lg, t);
     if (mod) dc.set(lg, mod);
   }
-  const pre = m.currentSeason ? ctx.preSeason.get(comp.id) : undefined;
-  if (pre && t >= pre.cutoff) {
-    return { ...base, dcModels: dc, drawParams: pre.drawParams, eloGoal: pre.eloGoal, leagueAvgGoals: pre.leagueAvgGoals };
-  }
-  return { ...base, dcModels: dc };
+  const pre = m.currentSeason ? ctx.preSeason.get(comp.id) : ctx.pastSeasonsFrom !== undefined ? ctx.pastPreSeason.get(pastKey(m)) : undefined;
+  const out: PredictContext =
+    pre && t >= pre.cutoff
+      ? { ...base, homeLeague, dcModels: dc, drawParams: pre.drawParams, eloGoal: pre.eloGoal, leagueAvgGoals: pre.leagueAvgGoals }
+      : { ...base, homeLeague, dcModels: dc };
+  const combined = ctx.wfCombined.get(m.id);
+  if (combined) out.precombined = combined;
+  return out;
 }
 
 /**
@@ -408,7 +494,7 @@ export function wfContext(ctx: BuildContext, m: MatchRecord): PredictContext {
  * competición y modelo Elo→goles (con los Dixon-Coles walk-forward vigentes en el corte), usando solo partidos
  * anteriores al corte. undefined si hay menos de PRESEASON_MIN_SAMPLES partidos.
  */
-export function preSeasonParams(ctx: BuildContext, cutoff: number): PreSeasonParams | undefined {
+export function preSeasonParams(ctx: BuildContext, cutoff: number, homeLeague = ctx.suite.eloBuild.homeLeague): PreSeasonParams | undefined {
   const samples = ctx.suite.eloBuild.samples.filter((s) => Date.parse(s.date) < cutoff);
   if (samples.length < PRESEASON_MIN_SAMPLES) return undefined;
   const calib = samples.filter((s) => s.calibrated);
@@ -419,41 +505,135 @@ export function preSeasonParams(ctx: BuildContext, cutoff: number): PreSeasonPar
     const mod = wfModelAt(ctx, lg, cutoff);
     if (mod) dcAt.set(lg, mod);
   }
-  const eloGoal = fitEloGoalModel(samples, ctx.suite.eloBuild.homeLeague, leagueAvgGoals, dcAt);
+  const eloGoal = fitEloGoalModel(samples, homeLeague, leagueAvgGoals, dcAt);
   return { cutoff, drawParams, eloGoal, leagueAvgGoals, samples: samples.length };
 }
 
+/** Clave de la temporada pasada de un partido (parámetros de pretemporada y estadísticas del banco). */
+function pastKey(m: MatchRecord): string {
+  return `${m.compId}|${m.season}`;
+}
+
 /**
- * Ajusta los Dixon-Coles walk-forward de cada liga (desde el inicio más temprano de las temporadas actuales, para
- * cubrir también copas y competiciones continentales) y calcula la predicción pre-partido de todos los partidos
- * terminados de la temporada actual. Rellena ctx.wfModels, ctx.wfTimeline, ctx.wf y ctx.xg.
+ * Liga doméstica de cada equipo para predecir un partido: la asignación ACTUAL de producción (homeLeague) salvo, solo
+ * en el banco (pastSeasonsFrom), para partidos de temporadas pasadas: ahí la actual delataría los ascensos y descensos
+ * de final de esa temporada (información posterior), así que se usa la de esa temporada (liga con más partidos en la
+ * temporada del partido y, a igualdad, en las anteriores; nunca las posteriores ni la actual). Sin liga esa temporada,
+ * el equipo queda sin liga doméstica.
  */
-export function computeWalkForward(ctx: BuildContext): { refits: number; predictions: number } {
+export function homeLeagueFor(ctx: BuildContext, m: Pick<MatchRecord, 'currentSeason' | 'season'>): Map<string, string> {
+  if (ctx.pastSeasonsFrom === undefined || m.currentSeason) return ctx.suite.eloBuild.homeLeague;
+  const cache = (ctx.pastHomeLeague ??= new Map());
+  let out = cache.get(m.season);
+  if (out) return out;
+  // equipo → liga → [partidos en esa temporada, partidos en temporadas anteriores]
+  const counts = new Map<string, Map<string, [number, number]>>();
+  for (const [compId, list] of ctx.matchesByComp) {
+    if (ctx.configById.get(compId)?.kind !== 'league') continue;
+    for (const x of list) {
+      if (x.currentSeason || x.season > m.season || x.status === 'cancelled') continue;
+      for (const t of [x.home.id, x.away.id]) {
+        const byComp = counts.get(t) ?? counts.set(t, new Map()).get(t)!;
+        const e = byComp.get(compId) ?? [0, 0];
+        e[x.season === m.season ? 0 : 1]++;
+        byComp.set(compId, e);
+      }
+    }
+  }
+  out = new Map();
+  for (const [team, byComp] of counts) {
+    let best: string | undefined;
+    let bk: [number, number, number] = [-1, -1, -1];
+    for (const [compId, [cur, before]] of byComp) {
+      const k: [number, number, number] = [cur, before, ctx.configById.get(compId)?.tier ?? 0];
+      if (k[0] > bk[0] || (k[0] === bk[0] && (k[1] > bk[1] || (k[1] === bk[1] && k[2] > bk[2])))) {
+        best = compId;
+        bk = k;
+      }
+    }
+    if (best) out.set(team, best);
+  }
+  cache.set(m.season, out);
+  return out;
+}
+
+/** (solo banco) el partido es de una temporada pasada y entra en las predicciones walk-forward adicionales. */
+export function isPastSeasonTarget(ctx: BuildContext, m: MatchRecord): boolean {
+  return ctx.pastSeasonsFrom !== undefined && !m.currentSeason && isFinishedRecord(m) && Date.parse(m.date) >= ctx.pastSeasonsFrom;
+}
+
+/** Inicio (ms) del walk-forward: primer partido terminado de las temporadas actuales (Infinity si no hay). */
+export function walkForwardStart(ctx: BuildContext): number {
   let from = Infinity;
   for (const list of ctx.matchesByComp.values()) {
     for (const m of list) if (m.currentSeason && isFinishedRecord(m)) from = Math.min(from, Date.parse(m.date));
   }
+  return from;
+}
+
+/**
+ * Dixon-Coles walk-forward de cada liga (desde el inicio más temprano de las temporadas actuales, para cubrir también
+ * copas y competiciones continentales), con los ganchos `dc` de la variante. Rellena ctx.wfModels y ctx.wfTimeline.
+ */
+export function fitWalkForwardModels(ctx: BuildContext): { refits: number } {
+  const from = walkForwardStart(ctx);
   let refits = 0;
-  if (Number.isFinite(from)) {
-    const fromIso = new Date(from).toISOString();
+  if (!Number.isFinite(from)) return { refits };
+  const fromIso = new Date(from).toISOString();
+  const dc = ctx.variant?.dc;
+  for (const comp of ctx.configs) {
+    if (comp.kind !== 'league') continue;
+    const list = ctx.matchesByComp.get(comp.id);
+    if (!list?.length) continue;
+    const models = walkForwardDC(list, dc?.xi ?? modelParam('dc.xi', MODEL.dcXi), ctx.fast ? 14 : 7, {
+      from: fromIso,
+      maxIter: ctx.fast ? 60 : 120,
+      windowDays: dc?.windowDays,
+      priorWeight: dc?.priorWeight,
+      hooks: dc,
+    });
+    ctx.wfModels.set(comp.id, models);
+    const timeline: { t: number; model: DCModel }[] = [];
+    for (const m of list) {
+      const mod = models.get(m.id);
+      if (!mod) continue;
+      if (timeline.length && timeline[timeline.length - 1].model === mod) continue;
+      timeline.push({ t: Date.parse(m.date), model: mod });
+    }
+    refits += timeline.length;
+    ctx.wfTimeline.set(comp.id, timeline);
+  }
+  // (solo banco) temporadas pasadas: ajuste adicional desde pastSeasonsFrom para los partidos anteriores a `from`
+  if (ctx.pastSeasonsFrom !== undefined && ctx.pastSeasonsFrom < from) {
+    const past: NonNullable<BuildContext['wfPast']> = { before: from, models: new Map(), timeline: new Map() };
     for (const comp of ctx.configs) {
       if (comp.kind !== 'league') continue;
-      const list = ctx.matchesByComp.get(comp.id);
-      if (!list?.length) continue;
-      const models = walkForwardDC(list, MODEL.dcXi, ctx.fast ? 14 : 7, { from: fromIso, maxIter: ctx.fast ? 60 : 120 });
-      ctx.wfModels.set(comp.id, models);
+      const list = (ctx.matchesByComp.get(comp.id) ?? []).filter((m) => Date.parse(m.date) < from);
+      if (!list.length) continue;
+      const models = walkForwardDC(list, dc?.xi ?? modelParam('dc.xi', MODEL.dcXi), ctx.fast ? 14 : 7, {
+        from: new Date(ctx.pastSeasonsFrom).toISOString(),
+        maxIter: ctx.fast ? 60 : 120,
+        windowDays: dc?.windowDays,
+        priorWeight: dc?.priorWeight,
+        hooks: dc,
+      });
+      past.models.set(comp.id, models);
       const timeline: { t: number; model: DCModel }[] = [];
       for (const m of list) {
         const mod = models.get(m.id);
-        if (!mod) continue;
-        if (timeline.length && timeline[timeline.length - 1].model === mod) continue;
+        if (!mod || (timeline.length && timeline[timeline.length - 1].model === mod)) continue;
         timeline.push({ t: Date.parse(m.date), model: mod });
       }
       refits += timeline.length;
-      ctx.wfTimeline.set(comp.id, timeline);
+      past.timeline.set(comp.id, timeline);
     }
+    ctx.wfPast = past;
   }
-  // parámetros sin fuga por competición: corte = primer partido terminado de su temporada actual (por día)
+  return { refits };
+}
+
+/** Parámetros sin fuga por competición: corte = primer partido terminado de su temporada actual (por día). */
+function computePreSeason(ctx: BuildContext): void {
   const byCutoff = new Map<number, PreSeasonParams | undefined>();
   for (const [compId, list] of ctx.matchesByComp) {
     if (!ctx.configById.has(compId)) continue;
@@ -465,19 +645,149 @@ export function computeWalkForward(ctx: BuildContext): { refits: number; predict
     const p = byCutoff.get(day);
     if (p) ctx.preSeason.set(compId, p);
   }
-  let n = 0;
+}
+
+/**
+ * (solo banco) parámetros sin fuga de cada temporada pasada con partidos desde pastSeasonsFrom: corte = día del primer
+ * partido terminado de esa temporada (como computePreSeason con la actual). Sin parámetros propios (menos de
+ * PRESEASON_MIN_SAMPLES partidos anteriores) sus partidos NO se predicen (los actuales tendrían fuga).
+ */
+function computePastPreSeason(ctx: BuildContext): void {
+  if (ctx.pastSeasonsFrom === undefined) return;
+  const first = new Map<string, number>();
+  const wanted = new Map<string, MatchRecord>();
   for (const [compId, list] of ctx.matchesByComp) {
     if (!ctx.configById.has(compId)) continue;
     for (const m of list) {
-      if (!m.currentSeason || !isFinishedRecord(m) || ctx.wf.has(m.id)) continue;
-      const r = predictProbsOnly(m, wfContext(ctx, m));
-      if (![r.p.home, r.p.draw, r.p.away, r.lambdaHome, r.lambdaAway].every(Number.isFinite)) continue;
-      ctx.wf.set(m.id, { p: r.p, over25: r.over25, btts: r.btts, lambdaHome: r.lambdaHome, lambdaAway: r.lambdaAway, sources: r.sources });
-      ctx.xg.set(m.id, { home: r.lambdaHome, away: r.lambdaAway });
+      if (m.currentSeason || !isFinishedRecord(m)) continue;
+      const k = pastKey(m);
+      first.set(k, Math.min(first.get(k) ?? Infinity, Date.parse(m.date)));
+      if (isPastSeasonTarget(ctx, m)) wanted.set(k, m);
+    }
+  }
+  // por día de corte y temporada: el modelo Elo→goles usa la liga doméstica de ESA temporada (homeLeagueFor)
+  const byCutoff = new Map<string, PreSeasonParams | undefined>();
+  for (const [k, m] of wanted) {
+    const day = Math.floor(first.get(k)! / DAY_MS) * DAY_MS;
+    const ck = `${day}|${m.season}`;
+    if (!byCutoff.has(ck)) byCutoff.set(ck, preSeasonParams(ctx, day, homeLeagueFor(ctx, m)));
+    ctx.pastPreSeason.set(k, byCutoff.get(ck));
+  }
+}
+
+/** Partidos terminados que predice el walk-forward: temporada actual (y, solo en el banco, temporadas pasadas). */
+function isWalkForwardTarget(ctx: BuildContext, m: MatchRecord): boolean {
+  if (m.currentSeason) return isFinishedRecord(m);
+  return isPastSeasonTarget(ctx, m) && !!ctx.pastPreSeason.get(pastKey(m));
+}
+
+function storeWf(ctx: BuildContext, id: string, r: ProbsOnlyResult): boolean {
+  if (![r.p.home, r.p.draw, r.p.away, r.lambdaHome, r.lambdaAway].every(Number.isFinite)) return false;
+  ctx.wf.set(id, { p: r.p, over25: r.over25, btts: r.btts, lambdaHome: r.lambdaHome, lambdaAway: r.lambdaAway, sources: r.sources });
+  ctx.xg.set(id, { home: r.lambdaHome, away: r.lambdaAway });
+  return true;
+}
+
+/** Fila de reajuste de un combinador: componentes + resultado a 90' (o final si no se puede reconstruir). */
+export function walkForwardRowOf(row: ComponentRow, m: MatchRecord): WalkForwardRow | undefined {
+  if (!isFinishedRecord(m)) return undefined;
+  const d = settleDataOf(m);
+  const hg = d ? d.hg : m.score.home;
+  const ag = d ? d.ag : m.score.away;
+  const out: WalkForwardRow = { ...row, outcome: hg > ag ? 0 : hg === ag ? 1 : 2, hg, ag };
+  if (!d) out.extraTimeUnresolved = true;
+  return out;
+}
+
+/** Fechas de reajuste del combinador (ms) que cubren [first, last]: día 1 de cada mes UTC o cada N días. */
+export function refitBoundaries(first: number, last: number, every: 'monthly' | number = 'monthly'): number[] {
+  const out: number[] = [];
+  if (!Number.isFinite(first) || !Number.isFinite(last)) return out;
+  if (every === 'monthly') {
+    const d = new Date(first);
+    let y = d.getUTCFullYear();
+    let mo = d.getUTCMonth();
+    for (let t = Date.UTC(y, mo, 1); t <= last; t = Date.UTC(y, mo, 1)) {
+      out.push(t);
+      mo++;
+      if (mo === 12) {
+        mo = 0;
+        y++;
+      }
+    }
+    return out;
+  }
+  const step = Math.max(1, Math.round(every)) * DAY_MS;
+  for (let t = Math.floor(first / DAY_MS) * DAY_MS; t <= last; t += step) out.push(t);
+  return out;
+}
+
+/**
+ * Predicción pre-partido (walk-forward) de todos los partidos terminados de la temporada actual. Con un combinador
+ * de variante (`combine`): componentes de todos los partidos → orden cronológico → en cada fecha de reajuste
+ * prepare(filas estrictamente anteriores) → blend; al final prepare(todas las filas) para los partidos próximos.
+ */
+export function predictWalkForward(ctx: BuildContext): { predictions: number } {
+  computePreSeason(ctx);
+  computePastPreSeason(ctx);
+  let n = 0;
+  const combine = ctx.variant?.combine;
+  if (!combine) {
+    for (const [compId, list] of ctx.matchesByComp) {
+      if (!ctx.configById.has(compId)) continue;
+      for (const m of list) {
+        if (!isWalkForwardTarget(ctx, m) || ctx.wf.has(m.id)) continue;
+        if (storeWf(ctx, m.id, predictProbsOnly(m, wfContext(ctx, m)))) n++;
+      }
+    }
+    return { predictions: n };
+  }
+  const items: { m: MatchRecord; t: number; pctx: PredictContext; comps: PredictComponents; row: ComponentRow }[] = [];
+  const seen = new Set<string>();
+  for (const [compId, list] of ctx.matchesByComp) {
+    if (!ctx.configById.has(compId)) continue;
+    for (const m of list) {
+      if (!isWalkForwardTarget(ctx, m) || seen.has(m.id)) continue;
+      seen.add(m.id);
+      const pctx = wfContext(ctx, m);
+      const comps = predictComponents(m, pctx);
+      items.push({ m, t: Date.parse(m.date), pctx, comps, row: componentRow(comps, pctx) });
+    }
+  }
+  items.sort((a, b) => a.t - b.t || a.m.id.localeCompare(b.m.id));
+  const rows: WalkForwardRow[] = [];
+  const bounds = items.length ? refitBoundaries(items[0].t, items[items.length - 1].t, combine.refitEvery ?? 'monthly') : [];
+  let bi = 0;
+  let done = 0; // items[0..done) ya están en `rows`
+  const prepareAt = (t: number) => {
+    while (done < items.length && items[done].t < t) {
+      const r = walkForwardRowOf(items[done].row, items[done].m);
+      if (r) rows.push(r);
+      done++;
+    }
+    combine.prepare?.(rows.slice(), new Date(t).toISOString());
+  };
+  for (const it of items) {
+    while (bi < bounds.length && bounds[bi] <= it.t) prepareAt(bounds[bi++]);
+    const combined = blendParts(combine.blend(it.row));
+    if (storeWf(ctx, it.m.id, predictProbsFromComponents(it.comps, it.pctx, combined))) {
+      ctx.wfCombined.set(it.m.id, combined);
       n++;
     }
   }
-  return { refits, predictions: n };
+  // partidos próximos: combinador reajustado con todas las filas anteriores a la fecha del build
+  prepareAt(ctx.now);
+  return { predictions: n };
+}
+
+/**
+ * Ajusta los Dixon-Coles walk-forward de cada liga y calcula la predicción pre-partido de todos los partidos
+ * terminados de la temporada actual. Rellena ctx.wfModels, ctx.wfTimeline, ctx.wf y ctx.xg.
+ */
+export function computeWalkForward(ctx: BuildContext): { refits: number; predictions: number } {
+  const { refits } = fitWalkForwardModels(ctx);
+  const { predictions } = predictWalkForward(ctx);
+  return { refits, predictions };
 }
 
 // ---------------------------------------------------------------------------
@@ -518,30 +828,86 @@ export function currentElo(ctx: BuildContext, team: string): number {
 /**
  * Contexto de estadísticas (córners, tarjetas, tiros...) de una competición: partidos terminados de su temporada
  * actual + partidos de sus equipos (cualquier competición) de los últimos TEAM_WINDOW_DAYS días. Con `before`
- * solo usa partidos anteriores (fichas de partidos ya jugados). Cacheado por competición y día.
+ * solo usa partidos anteriores (fichas de partidos ya jugados). Cacheado por competición y día. `opts.keys`: solo esas
+ * estadísticas (banco de pruebas: córners y tarjetas).
  */
-export function statContext(ctx: BuildContext, compId: string, before?: number): StatContext {
+export function statContext(ctx: BuildContext, compId: string, before?: number, opts: { keys?: StatKey[]; pastSeason?: number } = {}): StatContext {
   const cutoff = before ?? ctx.now + 1;
   const dayKey = before === undefined ? 'now' : String(Math.floor(before / DAY_MS));
-  const key = `${compId}|${dayKey}`;
+  const base = opts.keys ? `${compId}|${dayKey}|${opts.keys.join(',')}` : `${compId}|${dayKey}`;
+  const key = opts.pastSeason !== undefined ? `${base}|pasada ${opts.pastSeason}` : base;
   let sc = ctx.statContexts.get(key);
   if (sc) return sc;
   const limit = before === undefined ? cutoff : Math.floor(before / DAY_MS) * DAY_MS;
   const from = limit - TEAM_WINDOW_DAYS * DAY_MS;
   const pool = new Map<string, MatchRecord>();
-  for (const m of currentMatches(ctx, compId)) {
+  // (solo banco) partido de una temporada pasada: partidos y equipos de ESA temporada en lugar de la actual
+  const season =
+    opts.pastSeason !== undefined ? (ctx.matchesByComp.get(compId) ?? []).filter((m) => !m.currentSeason && m.season === opts.pastSeason) : currentMatches(ctx, compId);
+  for (const m of season) {
     if (isFinishedRecord(m) && Date.parse(m.date) < limit) pool.set(m.id, m);
   }
-  for (const team of competitionTeams(ctx, compId)) {
+  const teams =
+    opts.pastSeason !== undefined ? [...new Set(season.filter((m) => m.status !== 'cancelled').flatMap((m) => [m.home.id, m.away.id]))] : competitionTeams(ctx, compId);
+  for (const team of teams) {
     for (const m of ctx.matchesByTeam.get(team) ?? []) {
       if (!isFinishedRecord(m)) continue;
       const t = Date.parse(m.date);
       if (t >= from && t < limit) pool.set(m.id, m);
     }
   }
-  sc = buildStatContext([...pool.values()], compId);
+  const { adjust: _adjust, ...statParams } = ctx.variant?.stats ?? {};
+  sc = buildStatContext([...pool.values()], compId, { ...statParams, ...(opts.keys ? { keys: opts.keys } : {}) });
   ctx.statContexts.set(key, sc);
   return sc;
+}
+
+/**
+ * Multiplicadores de las medias proyectadas de un partido (undefined = ninguno).
+ *  - Producción (sin gancho stats.adjust): árbitro designado (analytics/referee.ts, MODEL.referee) en tarjetas y
+ *    faltas, solo si el partido tiene árbitro conocido.
+ *  - Con gancho stats.adjust de la variante: SUSTITUYE al de producción (`() => ({})` = producción anterior al
+ *    26-nov-2026). El gancho recibe el partido sin resultado (preMatchView), el pasado anterior a su inicio y las medias
+ *    de producción.
+ */
+export function statMultipliers(ctx: BuildContext, m: MatchRecord, sc: StatContext): StatPairs | undefined {
+  const adjust = ctx.variant?.stats?.adjust;
+  const t = Date.parse(m.date);
+  if (!adjust) {
+    if (!m.referee?.id) return undefined;
+    const out = refereeMultipliers(m, historyView(ctx.history, Number.isFinite(t) ? t : ctx.now), expectedPairs(m.home.id, m.away.id, sc), refereeOptions(), ctx.refereeMemo);
+    return Object.keys(out).length ? out : undefined;
+  }
+  const comp = ctx.configById.get(m.compId);
+  if (!comp) return undefined;
+  const out = adjust({
+    ctx: { comp, configs: ctx.configById, homeLeague: homeLeagueFor(ctx, m) },
+    match: preMatchView(m),
+    history: historyView(ctx.history, Number.isFinite(t) ? t : ctx.now),
+    base: expectedPairs(m.home.id, m.away.id, sc),
+  });
+  for (const [k, f] of Object.entries(out ?? {})) {
+    if (!f || !(f.home > 0) || !(f.away > 0) || !Number.isFinite(f.home) || !Number.isFinite(f.away)) {
+      throw new Error(`Variante «${ctx.variant?.name}»: stats.adjust devolvió un multiplicador no válido para «${k}» (${JSON.stringify(f)}) en el partido ${m.id}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Proyecciones de estadísticas de un partido: ÚNICO camino de todas las proyecciones (fichas, pronósticos del día, alta
+ * confianza, cuota alta y banco de pruebas) para que el gancho stats.adjust de una variante llegue a todas. `before`:
+ * solo partidos anteriores a ese día (partidos ya jugados); sin él, el contexto actual. `opts.keys`: solo esas
+ * estadísticas; `opts.teamDists`: recibe las distribuciones de cada equipo (banco).
+ */
+export function projectStatsFor(
+  ctx: BuildContext,
+  m: MatchRecord,
+  before?: number,
+  opts: { keys?: StatKey[]; teamDists?: TeamStatDists } = {},
+): StatProjection[] {
+  const sc = statContext(ctx, m.compId, before, { keys: opts.keys, ...(isPastSeasonTarget(ctx, m) ? { pastSeason: m.season } : {}) });
+  return projectMatchStats(m.home.id, m.away.id, sc, statMultipliers(ctx, m, sc), opts.teamDists);
 }
 
 /** Fecha de inicio (ms) de la ventana de resultados publicados. */
